@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.25
+
+- Make the animated status-mark test sample fixed points in each animation cycle. The test had blocked the 0.0.24 release on Linux.
+- Include native SSH workspaces, machine groups, and compact sidebar rows from 0.0.24.
+
 ## 0.0.24
 
 - Open saved SSH machines in Hergo's native workspace view. Remote tabs and panes run on the selected host, and disconnecting leaves the remote session running.

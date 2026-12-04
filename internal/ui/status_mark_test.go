@@ -35,9 +35,18 @@ func encoded(t *testing.T, tester *native.Tester) []byte {
 
 func TestWorkingAndWaitingMarksAnimateUnlessMotionIsReduced(t *testing.T) {
 	for _, value := range []string{"working", "blocked"} {
+		period := statusSpinPeriod
+		if value == "blocked" {
+			period = statusPulsePeriod
+		}
 		moving := statusMarkTester(value, false)
+		// At the start of the pulse the solid dot covers the halo. Sample
+		// the start and midpoint so the wall clock cannot hide both halos.
+		elapsed := time.Duration(moving.Now().UnixMilli()%period.Milliseconds()) * time.Millisecond
+		moving.Advance(period - elapsed)
+		moving.Frame()
 		before := encoded(t, moving)
-		moving.Advance(300 * time.Millisecond)
+		moving.Advance(period / 2)
 		moving.Frame()
 		if bytes.Equal(before, encoded(t, moving)) {
 			t.Errorf("%s mark does not move", value)
