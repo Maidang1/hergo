@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Maidang1/hergo/internal/endpoint"
 	"github.com/Maidang1/hergo/internal/herdr"
 	"github.com/Maidang1/hergo/internal/input"
 	"github.com/egoist/mygo"
@@ -51,14 +52,18 @@ type KeyResult struct {
 type Config struct {
 	// NativeSurface opts into endpoint cells; Windows always uses them.
 	NativeSurface bool
-	OnPaste       func(Binding, transfer.Data) bool
-	Binary        string
-	Target        herdr.Target
-	Env           []string
-	Post          func(func())
-	Changed       func()
-	OnScroll      func(Binding, int)
-	OnKey         func(Binding, ui.Modifiers, ui.Key, InputState) KeyResult
+	// RemoteSurface is a negotiated SSH endpoint owned by this host.
+	RemoteSurface     *endpoint.Client
+	SurfaceLost       func(error)
+	AcceptRemoteInput func() bool
+	OnPaste           func(Binding, transfer.Data) bool
+	Binary            string
+	Target            herdr.Target
+	Env               []string
+	Post              func(func())
+	Changed           func()
+	OnScroll          func(Binding, int)
+	OnKey             func(Binding, ui.Modifiers, ui.Key, InputState) KeyResult
 	// OnSearch reports a pane's search status on the UI thread, while the
 	// binding still owns its terminal.
 	OnSearch func(Binding, terminal.SearchStatus)
@@ -131,10 +136,30 @@ type Host struct {
 
 func New(c Config) *Host {
 	h := newHost(c, openTerminal)
-	if c.NativeSurface || runtime.GOOS == "windows" {
+	if c.RemoteSurface != nil || c.NativeSurface || runtime.GOOS == "windows" {
 		h.surface = newSurfaceBackend(h)
 	}
 	return h
+}
+
+func (h *Host) SurfaceReady(tab, pane string) bool {
+	if h.surface == nil {
+		return true
+	}
+	h.surface.mu.Lock()
+	client := h.surface.client
+	h.surface.mu.Unlock()
+	return client != nil && client.SurfaceFocused(tab, pane)
+}
+
+// Suspend releases the visible surface while keeping native pane views for the
+// next visit. An attach-based host releases its PTY ownership.
+func (h *Host) Suspend() {
+	if h.surface != nil {
+		h.surface.update(surfaceSelection{})
+		return
+	}
+	h.Reconcile(nil)
 }
 func newHost(c Config, f factory) *Host {
 	c.Env = append([]string(nil), c.Env...)

@@ -10,10 +10,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Maidang1/hergo/internal/localipc"
 )
+
+var ErrIncompatible = errors.New("incompatible Herdr endpoint")
 
 type Command struct {
 	CommandID     string   `json:"command_id"`
@@ -69,6 +72,9 @@ type Client struct {
 	changed         func()
 	errorSequence   uint64
 	socket          string
+	dial            func(context.Context) (net.Conn, error)
+	health          bool
+	lastFrame       atomic.Int64
 	mu              sync.Mutex
 	writeMu         sync.Mutex
 	imageMu         sync.Mutex
@@ -115,6 +121,11 @@ func NewSurface(apiSocket string) *Client {
 	c.requireSurface = true
 	return c
 }
+func NewRemoteSurface(dial func(context.Context) (net.Conn, error)) *Client {
+	c := NewSurface("")
+	c.dial, c.health = dial, true
+	return c
+}
 func NewSocket(clientSocket string) *Client {
 	return &Client{socket: clientSocket, pending: make(map[string]*pending)}
 }
@@ -129,7 +140,13 @@ func (c *Client) Start(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	c.cancel = cancel
 	c.mu.Unlock()
-	conn, err := localipc.DialContext(runCtx, c.socket)
+	var conn net.Conn
+	var err error
+	if c.dial != nil {
+		conn, err = c.dial(runCtx)
+	} else {
+		conn, err = localipc.DialContext(runCtx, c.socket)
+	}
 	if err != nil {
 		c.fail(err)
 		return err
@@ -163,7 +180,7 @@ func (c *Client) Start(ctx context.Context) error {
 	if err == nil {
 		d := decoder{b: b}
 		if d.uint() != controlTag || d.str() != "endpoint.welcome.v1" {
-			err = errors.New("server does not support endpoint generation 1")
+			err = fmt.Errorf("%w: server does not support endpoint generation 1", ErrIncompatible)
 		} else {
 			data := d.str()
 			err = d.finish()
@@ -175,12 +192,15 @@ func (c *Client) Start(ctx context.Context) error {
 	if err == nil {
 		w := negotiated
 		if w.Error != nil {
-			err = errors.New(w.Error.Message)
+			err = fmt.Errorf("%w: %s", ErrIncompatible, w.Error.Message)
 		} else if w.Generation != 1 || w.SnapshotCodec != "shell.snapshot.v1" || w.SurfaceCodec != "shell.surface.v1" || w.InputCodec != "shell.input.semantic.v1" || w.BlobCodec != "shell.blob.v1" {
-			err = errors.New("incompatible endpoint core codecs")
+			err = fmt.Errorf("%w: core codecs", ErrIncompatible)
 		}
 		if err == nil && c.requireSurface && (!slices.Contains(w.Capabilities, "surface_interest") || !slices.Contains(w.Methods, "client_shell.surface.set") || !slices.Contains(w.Methods, "tab.focus") || !slices.Contains(w.Methods, "pane.focus")) {
-			err = errors.New("Herdr does not advertise native terminal surfaces; update Herdr")
+			err = fmt.Errorf("%w: Herdr does not advertise native terminal surfaces", ErrIncompatible)
+		}
+		if err == nil && c.health && !slices.Contains(w.Capabilities, "health_check") {
+			err = fmt.Errorf("%w: remote Herdr does not advertise health checks", ErrIncompatible)
 		}
 	}
 	if err != nil {
@@ -195,8 +215,12 @@ func (c *Client) Start(ctx context.Context) error {
 	}
 	c.welcome = negotiated
 	c.state.Connected = true
+	c.lastFrame.Store(time.Now().UnixNano())
 	c.mu.Unlock()
 	go c.readLoop(conn)
+	if c.health {
+		go c.monitorHealth(runCtx)
+	}
 	c.notify()
 	return nil
 }
@@ -214,6 +238,14 @@ func (c *Client) Latest() State {
 		s.Snapshot = &v
 	}
 	return s
+}
+
+func (c *Client) SurfaceFocused(tab, pane string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := &c.state
+	return state.Connected && state.Surface != nil && state.SurfaceSnapshot != nil &&
+		state.SurfaceSnapshot.FocusedTabID == tab && state.SurfaceSnapshot.FocusedPaneID == pane
 }
 func (c *Client) Close() error {
 	c.mu.Lock()
@@ -254,9 +286,34 @@ func (c *Client) readLoop(conn net.Conn) {
 			c.fail(err)
 			return
 		}
+		c.lastFrame.Store(time.Now().UnixNano())
 		if err = c.handle(b); err != nil {
 			c.fail(err)
 			return
+		}
+	}
+}
+
+func (c *Client) monitorHealth(ctx context.Context) {
+	start := time.Now()
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			quiet := now.Sub(time.Unix(0, c.lastFrame.Load()))
+			c.mu.Lock()
+			hasSnapshot := c.state.Snapshot != nil
+			c.mu.Unlock()
+			if (!hasSnapshot && now.Sub(start) >= 10*time.Second) || quiet >= 15*time.Second {
+				c.fail(errors.New("remote Herdr endpoint stopped responding"))
+				return
+			}
+			if quiet >= 5*time.Second && c.send(ctx, control("endpoint.health.ping.v1", "")) != nil {
+				return
+			}
 		}
 	}
 }

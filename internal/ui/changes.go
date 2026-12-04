@@ -62,7 +62,7 @@ type changesUI struct {
 }
 
 func (w *Window) workspaceRepo(id string) bool {
-	if id == "" {
+	if id == "" || w.machine.ID != "" {
 		return false
 	}
 	for _, row := range w.currentView().Rows {
@@ -74,7 +74,7 @@ func (w *Window) workspaceRepo(id string) bool {
 }
 
 func (w *Window) changesTarget() changesTarget {
-	if w.app == nil {
+	if w.app == nil || w.machine.ID != "" {
 		return changesTarget{}
 	}
 	v := w.currentView()

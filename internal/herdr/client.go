@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
-
-	"github.com/Maidang1/hergo/internal/localipc"
 )
 
 const MaxLineBytes = 16 * 1024 * 1024
@@ -17,7 +15,7 @@ const MaxLineBytes = 16 * 1024 * 1024
 func Call(ctx context.Context, target Target, method string, params any, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	conn, err := localipc.DialContext(ctx, target.Socket)
+	conn, err := target.dialAPI(ctx)
 	if err != nil {
 		return fmt.Errorf("%s: %w", method, err)
 	}

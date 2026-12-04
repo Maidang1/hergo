@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/Maidang1/hergo/internal/localipc"
 )
 
 // callLong owns an independent connection for a request the server answers
@@ -17,7 +15,7 @@ import (
 func callLong(ctx context.Context, target Target, method string, params any, timeout time.Duration, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout+5*time.Second)
 	defer cancel()
-	conn, err := localipc.DialContext(ctx, target.Socket)
+	conn, err := target.dialAPI(ctx)
 	if err != nil {
 		return fmt.Errorf("%s: %w", method, err)
 	}

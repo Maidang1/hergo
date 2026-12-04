@@ -31,7 +31,7 @@ func cardOperation(action string, pane app.PaneRow, frame app.View, p session.Pu
 	return session.Operation{Kind: kind, TargetID: p.TargetID, Epoch: p.Epoch, WorkspaceID: actual.WorkspaceID, TabID: actual.TabID, PaneID: actual.ID, TerminalID: actual.TerminalID, Direction: direction}, true
 }
 func (w *Window) cardActionOperation(action string, pane app.PaneRow, frame app.View) (session.Operation, bool) {
-	if w.terminal == nil || w.terminal.session == nil || w.controller == nil {
+	if w.terminal == nil || w.terminal.session == nil || w.controller == nil || !w.remoteAction(action) {
 		return session.Operation{}, false
 	}
 	current := w.currentView()

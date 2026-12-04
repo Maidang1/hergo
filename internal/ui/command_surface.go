@@ -63,16 +63,28 @@ func (w *Window) OpenCommandSurface(title string, command, env []string, cwd str
 
 // OpenReviewCommandSurface retains command output until the user closes it.
 func (w *Window) OpenReviewCommandSurface(title string, command, env []string, cwd string) error {
-	return w.openCommandSurfaceMode(title, command, env, cwd, createCommandSurface, true)
+	return w.openCommandSurfaceMode(title, command, env, cwd, createCommandSurface, true, nil)
+}
+
+func (w *Window) SetCommandContext(ctx context.Context, post func(func())) {
+	w.commandContext, w.commandPost = ctx, post
+}
+
+func (w *Window) OpenMachineCommand(command, env []string, done func(int)) error {
+	return w.openCommandSurfaceMode("Herdr machines and sessions", command, env, "", createCommandSurface, true, done)
 }
 func (w *Window) openCommandSurface(title string, command, env []string, cwd string, create commandSurfaceFactory) error {
-	return w.openCommandSurfaceMode(title, command, env, cwd, create, false)
+	return w.openCommandSurfaceMode(title, command, env, cwd, create, false, nil)
 }
-func (w *Window) openCommandSurfaceMode(title string, command, env []string, cwd string, create commandSurfaceFactory, retain bool) error {
-	if w.terminal == nil || w.terminal.post == nil || w.terminal.ctx == nil {
+func (w *Window) openCommandSurfaceMode(title string, command, env []string, cwd string, create commandSurfaceFactory, retain bool, completion func(int)) error {
+	parent, post := w.commandContext, w.commandPost
+	if parent == nil && w.terminal != nil {
+		parent, post = w.terminal.ctx, w.terminal.post
+	}
+	if parent == nil || post == nil {
 		return errors.New("command surface requires a connected window")
 	}
-	if err := w.terminal.ctx.Err(); err != nil {
+	if err := parent.Err(); err != nil {
 		return err
 	}
 	if len(command) == 0 || !filepath.IsAbs(command[0]) {
@@ -86,11 +98,10 @@ func (w *Window) openCommandSurfaceMode(title string, command, env []string, cwd
 	w.details.open = false
 	w.details.generation++
 	w.details.busy = false
-	ctx, cancel := context.WithCancel(w.terminal.ctx)
+	ctx, cancel := context.WithCancel(parent)
 	s := &commandSurfaceState{title: title, cancel: cancel, focus: true, command: slices.Clone(command)}
 	w.commandSurfaceState = s
 	w.BlurInput()
-	post := w.terminal.post
 	exited := func() {
 		if !s.close() {
 			return
@@ -125,6 +136,9 @@ func (w *Window) openCommandSurfaceMode(title string, command, env []string, cwd
 					if w.commandSurfaceState == s {
 						s.completed = true
 						s.exitCode = code
+						if completion != nil {
+							completion(code)
+						}
 					}
 				})
 			} else {

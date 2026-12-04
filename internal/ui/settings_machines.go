@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/Maidang1/hergo/internal/design"
 	"github.com/Maidang1/hergo/internal/herdr"
@@ -9,31 +10,54 @@ import (
 )
 
 type machineSettings struct {
-	loaded, busy                        bool
-	catalog                             herdr.MachineCatalog
-	id, target, label, session, message string
+	loaded, busy, focusTarget                     bool
+	loadGeneration                                uint64
+	loadError                                     string
+	catalog                                       herdr.MachineCatalog
+	id, target, label, addLabel, session, message string
 }
 
 func (w *Window) loadMachines() {
-	s := &w.settings.machines
-	if s.busy {
-		return
+	if !w.settings.machines.busy {
+		w.reloadMachines(nil)
 	}
+}
+
+func (w *Window) LoadMachineCatalog() { w.loadMachines() }
+
+func (w *Window) reloadMachines(done func(herdr.MachineCatalog)) {
+	s := &w.settings.machines
 	s.loaded = true
 	s.busy = true
-	s.message = ""
+	s.loadError = ""
+	s.loadGeneration++
+	generation := s.loadGeneration
 	if w.hooks.Machines == nil {
 		s.busy = false
-		s.message = "Machine management is unavailable."
+		s.loadError = "Machine management is unavailable."
 		return
 	}
 	w.hooks.Machines(func(catalog herdr.MachineCatalog, err error) {
+		if generation != s.loadGeneration {
+			return
+		}
 		s.busy = false
 		if err != nil {
-			s.message = err.Error()
+			s.loadError = err.Error()
 			return
 		}
 		s.catalog = catalog
+		if w.hooks.MachineCatalogChanged != nil {
+			w.hooks.MachineCatalogChanged(catalog.Machines)
+		}
+		for _, machine := range catalog.Machines {
+			if w.machine.ID != "" && machine.ID == w.machine.ID {
+				w.machine.Label = machine.Label
+			}
+		}
+		if done != nil {
+			done(catalog)
+		}
 	})
 }
 func (w *Window) machineCommand(command herdr.MachineCommand) {
@@ -41,18 +65,84 @@ func (w *Window) machineCommand(command herdr.MachineCommand) {
 	if w.hooks.MachineCommand == nil {
 		return
 	}
-	if err := w.hooks.MachineCommand(command); err != nil {
+	generation := w.machineGeneration
+	var saved map[string]bool
+	if command.Action == "add" {
+		saved = make(map[string]bool, len(s.catalog.Machines))
+		for _, machine := range s.catalog.Machines {
+			saved[machine.ID] = true
+		}
+	}
+	if err := w.hooks.MachineCommand(command, func(code int) {
+		if code != 0 {
+			s.message = "Herdr could not finish the command. See the terminal output."
+			return
+		}
+		s.message = ""
+		w.reloadMachines(func(catalog herdr.MachineCatalog) {
+			switch command.Action {
+			case "add":
+				if generation != w.machineGeneration {
+					return
+				}
+				var added herdr.Machine
+				for _, machine := range catalog.Machines {
+					if !saved[machine.ID] && machine.Enabled && machine.Target == strings.TrimSpace(command.Value) &&
+						fallback(machine.Session, "default") == fallback(command.Session, "default") &&
+						(strings.TrimSpace(command.Label) == "" || machine.Label == strings.TrimSpace(command.Label)) {
+						if added.ID != "" {
+							added = herdr.Machine{}
+							break
+						}
+						added = machine
+					}
+				}
+				if added.ID != "" && w.hooks.SelectMachine != nil {
+					s.target, s.addLabel, s.session = "", "", ""
+					w.hooks.SelectMachine(added)
+				} else {
+					s.message = "Choose the saved machine from the main window."
+				}
+			case "disable", "remove":
+				if command.ID == w.machine.ID && w.hooks.SelectMachine != nil {
+					w.hooks.SelectMachine(herdr.Machine{})
+				}
+			case "reconnect":
+				if generation == w.machineGeneration && command.ID == w.machine.ID && w.retry != nil {
+					w.retry()
+				}
+			}
+		})
+	}); err != nil {
 		s.message = err.Error()
 		return
 	}
-	s.message = "Opened in the main window. Review Herdr's prompts there, then refresh this page."
+	s.message = "Review Herdr's prompts in the main window."
 }
 func (w *Window) settingsMachines(c *native.Context, p design.Palette) {
 	s := &w.settings.machines
 	if !s.loaded {
 		w.loadMachines()
 	}
-	w.settingsSection(c, "settings-machines", "Saved machines", "Remote sessions open Herdr's interactive terminal client in the main window. This does not add remote workspaces to the native sidebar. Refresh after changes.", p, func(g *settingsGroup) {
+	w.settingsSection(c, "settings-remote-open", "Add SSH Machine", "Herdr handles installation and authentication in the main window.", p, func(g *settingsGroup) {
+		g.row("SSH target", "Use an SSH config host, user@host, or ssh:// URL.", func() {
+			field := native.TextInput(c.Key("machine-target"), &s.target).Label("SSH target").Width(210)
+			if s.focusTarget {
+				field.Focus()
+				s.focusTarget = false
+			}
+		})
+		g.row("Display name", "Optional.", func() {
+			native.TextInput(c.Key("machine-add-label"), &s.addLabel).Label("Machine display name").Width(210)
+		})
+		g.row("Remote session", "Leave empty for the default session.", func() { native.TextInput(c.Key("machine-session"), &s.session).Label("Remote session name").Width(210) })
+		g.row("Connection", "Review prompts in the main window.", func() {
+			if native.Button(c, "Add machine…").Disabled(strings.TrimSpace(s.target) == "" || s.busy || w.hooks.MachineCommand == nil).Clicked() {
+				w.machineCommand(herdr.MachineCommand{Action: "add", Value: s.target, Label: s.addLabel, Session: fallback(strings.TrimSpace(s.session), "default")})
+			}
+		})
+	})
+	w.settingsSection(c, "settings-machines", "Saved machines", "Open a saved machine to use its workspaces in the main window.", p, func(g *settingsGroup) {
 		g.row("Machines and status", "Reads local saved profiles. Check status connects through SSH without prompting for authentication.", func() {
 			if native.Button(c, "Refresh").Disabled(s.busy).Clicked() {
 				w.loadMachines()
@@ -63,19 +153,13 @@ func (w *Window) settingsMachines(c *native.Context, p design.Palette) {
 		})
 		for _, entry := range s.catalog.Machines {
 			machine := entry
-			status := "Status unavailable"
-			for _, item := range s.catalog.Status {
-				if item.ID == machine.ID {
-					status = item.Status
-					if item.Error != "" {
-						status += " · " + item.Error
-					}
-					break
-				}
+			status := ""
+			if !machine.Enabled {
+				status = " · Disabled"
 			}
-			g.row(fallback(machine.Label, machine.ID), machine.Target+" · "+fallback(machine.Session, "default")+" · "+status, func() {
-				if native.Button(c.Key("machine-open:"+machine.ID), "Open…").Disabled(w.hooks.MachineCommand == nil || !machine.Enabled).Clicked() {
-					w.machineCommand(herdr.MachineCommand{Action: "open", Value: machine.Target, Session: machine.Session})
+			g.row(fallback(machine.Label, machine.ID), machine.Target+" · "+fallback(machine.Session, "default")+status, func() {
+				if native.Button(c.Key("machine-open:"+machine.ID), "Connect").Disabled(w.hooks.SelectMachine == nil || !machine.Enabled).Clicked() {
+					w.hooks.SelectMachine(machine)
 				}
 				action, label := "enable", "Enable"
 				if machine.Enabled {
@@ -93,13 +177,16 @@ func (w *Window) settingsMachines(c *native.Context, p design.Palette) {
 				if native.Button(c.Key("machine-reconnect:"+machine.ID), "Reconnect…").Disabled(w.hooks.MachineCommand == nil).Clicked() {
 					w.machineCommand(herdr.MachineCommand{Action: "reconnect", ID: machine.ID})
 				}
+				if native.Button(c.Key("machine-terminal:"+machine.ID), "Open in Terminal…").Disabled(w.hooks.MachineCommand == nil || !machine.Enabled).Clicked() {
+					w.machineCommand(herdr.MachineCommand{Action: "open", Value: machine.Target, Session: machine.Session})
+				}
 				if native.Button(c.Key("machine-remove:"+machine.ID), "Remove…").Disabled(w.hooks.MachineCommand == nil).Clicked() {
 					w.machineCommand(herdr.MachineCommand{Action: "remove", ID: machine.ID})
 				}
 			})
 		}
 		if len(s.catalog.Machines) == 0 {
-			g.row("No saved machines", "Add an SSH target below.", func() {})
+			g.row("No saved machines", "Add an SSH target above.", func() {})
 		}
 		if s.catalog.StatusError != "" {
 			g.block(func() { native.Text(c, s.catalog.StatusError).TextColor(p.Secondary) })
@@ -108,18 +195,6 @@ func (w *Window) settingsMachines(c *native.Context, p design.Palette) {
 			native.TextInput(c.Key("machine-label"), &s.label).Label("New machine label").Width(140)
 			if native.Button(c, "Save name").Disabled(s.id == "" || s.label == "" || w.hooks.MachineCommand == nil).Clicked() {
 				w.machineCommand(herdr.MachineCommand{Action: "rename", ID: s.id, Value: s.label})
-			}
-		})
-	})
-	w.settingsSection(c, "settings-remote-open", "Connect through SSH", "Herdr handles installation, authentication and confirmation in its terminal client. Enter an SSH target or open a saved machine above.", p, func(g *settingsGroup) {
-		g.row("SSH target", "For example user@host or an SSH config host.", func() { native.TextInput(c.Key("machine-target"), &s.target).Label("SSH target").Width(210) })
-		g.row("Remote session", "Leave empty for the default session.", func() { native.TextInput(c.Key("machine-session"), &s.session).Label("Remote session name").Width(210) })
-		g.row("Connection", "Review prompts in the main window.", func() {
-			if native.Button(c, "Add machine…").Disabled(s.target == "" || w.hooks.MachineCommand == nil).Clicked() {
-				w.machineCommand(herdr.MachineCommand{Action: "add", Value: s.target, Session: s.session})
-			}
-			if native.Button(c, "Open…").Disabled(s.target == "" || w.hooks.MachineCommand == nil).Clicked() {
-				w.machineCommand(herdr.MachineCommand{Action: "open", Value: s.target, Session: s.session})
 			}
 		})
 	})
@@ -138,6 +213,9 @@ func (w *Window) settingsMachines(c *native.Context, p design.Palette) {
 	})
 	if s.busy {
 		native.Text(c, "Reading machines and sessions…").TextColor(p.Secondary)
+	}
+	if s.loadError != "" {
+		native.Text(c, s.loadError).FontSize(12).TextColor(p.Danger)
 	}
 	if s.message != "" {
 		native.Text(c, s.message).FontSize(12).TextColor(p.Secondary)

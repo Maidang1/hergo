@@ -237,7 +237,7 @@ func (w *Window) terminalContent(c *native.Context, v app.View, p design.Palette
 		if w.findOpen() && w.find.pane == v.PaneID && findCard != nil {
 			w.findBar(c, *findCard, p)
 		}
-		if valid && !v.Layout.Zoomed {
+		if valid && !v.Layout.Zoomed && w.remoteReady() {
 			w.dividers(c, projection, v.Layout.Splits, previewDrag, p)
 		}
 		targets := make([]session.ScrollTarget, 0, len(t.panes))

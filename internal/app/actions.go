@@ -14,6 +14,14 @@ type pendingIntent struct {
 }
 
 func (a *App) ViewRevision() uint64 { return a.viewRevision }
+
+func (a *App) ClearViewIntents() {
+	clear(a.intents)
+	a.actionMessage = ""
+	a.viewRevision++
+	a.version++
+}
+
 func (a *App) Pending(kind session.OperationKind, paneID string) bool {
 	for _, p := range a.intents {
 		if p.operation.Kind == kind && p.operation.PaneID == paneID {

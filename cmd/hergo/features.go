@@ -139,21 +139,6 @@ func installFeatureHooks(h *view.ActionHooks, ctx context.Context, s *session.Se
 	h.SaveRestoreSettings = func(value herdr.RestoreSettings, done func(error)) {
 		go func() { err := herdr.SaveRestoreSettings(configPath(), value); post(func() { done(err) }) }()
 	}
-	h.Machines = func(done func(herdr.MachineCatalog, error)) {
-		go func() {
-			call, cancel := context.WithTimeout(ctx, 20*time.Second)
-			defer cancel()
-			catalog, err := herdr.ReadMachineCatalog(call, binary())
-			post(func() { done(catalog, err) })
-		}()
-	}
-	h.MachineCommand = func(command herdr.MachineCommand) error {
-		args, err := herdr.MachineArguments(command)
-		if err != nil {
-			return err
-		}
-		return screen.OpenReviewCommandSurface("Herdr machines and sessions", append([]string{binary()}, args...), herdr.CatalogEnvironment(os.Environ()), "")
-	}
 	h.PluginInstall = func(source string, update bool) error {
 		if !update && (strings.TrimSpace(source) == "" || strings.HasPrefix(source, "-") || strings.ContainsAny(source, "\x00\r\n")) {
 			return fmt.Errorf("enter a GitHub repository such as owner/repo")
@@ -166,6 +151,28 @@ func installFeatureHooks(h *view.ActionHooks, ctx context.Context, s *session.Se
 			return screen.OpenReviewCommandSurface("Update Herdr plugins", []string{binary(), "plugin", "update"}, env, "")
 		}
 		return screen.OpenReviewCommandSurface("Install Herdr plugin", []string{binary(), "plugin", "install", source}, env, "")
+	}
+}
+
+func installMachineHooks(h *view.ActionHooks, ctx context.Context, screen *view.Window, post func(func()), binary func() string, focus func()) {
+	h.Machines = func(done func(herdr.MachineCatalog, error)) {
+		go func() {
+			call, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			catalog, err := herdr.ReadMachineCatalog(call, binary())
+			post(func() { done(catalog, err) })
+		}()
+	}
+	h.MachineCommand = func(command herdr.MachineCommand, done func(int)) error {
+		args, err := herdr.MachineArguments(command)
+		if err != nil {
+			return err
+		}
+		if err := screen.OpenMachineCommand(append([]string{binary()}, args...), herdr.CatalogEnvironment(os.Environ()), done); err != nil {
+			return err
+		}
+		focus()
+		return nil
 	}
 }
 

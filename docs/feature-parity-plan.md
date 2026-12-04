@@ -26,7 +26,7 @@
 - GitHub 登录/PR/Issues/评论（herdr-gpui `src/github/`、`src/pull_request/`）
 - AI 额度/用量面板（herdr-gpui `src/usage/`；Herdr 状态栏 usage chips）
 - 内置浏览器标签与页面标注（kero `browser.go`；herdr-gpui `src/browser/`）
-- Teleport/云设备管理及原生多机器侧栏（herdr-gpui `src/cloud*/`）；本地保存的 SSH 机器与交互式连接入口见下方新增管理能力。
+- Teleport 和云设备管理（herdr-gpui `src/cloud*/`）。Hergo 的 Spaces 按机器分组显示本机和已保存的 SSH 工作区。
 - Worktree checkpoint/Review diff 审查、Orchestrator、Smart Dispatch（herdr-gpui）
 - Agent 技能安装、程序状态上报 OSC 7501（kero `internal/cli` skills/report）
 - VS Code/px0 内嵌编辑器（herdr-gpui `src/code_server/`）
@@ -67,7 +67,7 @@ Option 作 Meta 同时修正了 mygo 的缺陷：macOS 输入法在 Meta 键之�
 - Settings → Plugins：列表、enable/disable、actions、支持的 tab/split 入口与按需展开日志；GitHub install/update 在独立命令终端交互确认，popup/overlay 不当普通 pane 打开。
 - Settings → Session restore：写 Herdr 配置的 `session.resume_agents_on_restore` 和 `experimental.pane_history`，保留未知配置/注释，原子替换并保留符号链接目标，不主动重启。
 - 输出提醒：独立可取消连接执行 `pane.wait_for_output`，recent 80 行，substring/Rust regex，默认 30 分钟，最大 24 小时。匹配后通知一次，不自动跳转；终端/epoch 变化和退出取消。
-- Settings → Machines：读取本地 typed 机器和命名会话列表；状态检查显式执行。保存机器管理、SSH setup/auth/open 和本地 session attach 使用独立交互终端，命令退出结果保留至关闭。不承诺原生远程侧栏；远程连接与 Windows 命令终端未实机验证。
+- Settings → Machines 读取 Herdr 保存的机器和本地命名会话。主窗口按当前 SSH 机器显示原生工作区、标签、窗格与 Agent。首次设置、认证和独立 Herdr 终端入口使用交互终端，系统 OpenSSH 承载原生会话连接。
 
 明确不提供 agent cost/history。agent start 与 pane move 已在第六批按显式用户操作提供。
 

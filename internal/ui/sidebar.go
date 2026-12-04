@@ -42,23 +42,44 @@ func (w *Window) sidebar(c *native.Context, v app.View, p design.Palette) {
 		})
 		rows, agents := w.filteredSidebar(v)
 		agents = w.filterAgentView(agents, v.WorkspaceID)
+		var groups []workspaceGroup
+		count := len(rows)
+		if w.hooks.MachineView != nil {
+			groups = w.workspaceGroups(v)
+			count = 0
+			for _, group := range groups {
+				count += len(group.rows)
+			}
+		}
 		// Keep scrollbar tracks outside the clipped sections; wheel and
 		// touchpad scrolling still use the full list area.
 		native.Column(c.Key("sidebar-information")).Grow(1).Basis(0).MinHeight(0).FillWidth().Children(func() {
 			native.Column(c.Key("sidebar-spaces-section")).Grow(1).Basis(0).MinHeight(0).FillWidth().PaddingX(8).Clip().Children(func() {
-				w.sidebarSectionHeader(c, "Spaces", len(rows), p, func() { w.newWorkspaceButton(c, p) })
+				w.sidebarSectionHeader(c, "Spaces", count, p, func() { w.newWorkspaceButton(c, p) })
 				native.Scroll(c.Key("sidebar-spaces")).Grow(1).Basis(0).MinHeight(0).FillWidth().ScrollbarInsets(0, -w.sidebarWidth, 0, -w.sidebarWidth).Label("Spaces list").Children(func() {
 					native.Column(c).FillWidth().Padding(0, 0, 8, 0).Gap(2).Children(func() {
-						for _, row := range rows {
-							w.workspace(c, row, p)
+						if w.hooks.MachineView != nil {
+							for _, group := range groups {
+								w.machineGroup(c, group, p)
+							}
+						} else {
+							for _, row := range rows {
+								w.workspace(c, row, p, nil)
+							}
 						}
-						if len(rows) == 0 {
+						if count == 0 && len(groups) == 0 {
 							w.sidebarEmpty(c, "No matching spaces", p)
 						}
 					})
 				})
 			})
-			native.Column(c.Key("sidebar-agents-section")).Grow(1).Basis(0).MinHeight(0).FillWidth().PaddingX(8).Clip().Children(func() {
+			agentSection := native.Column(c.Key("sidebar-agents-section")).MinHeight(0).FillWidth().PaddingX(8).Clip()
+			if len(agents) == 0 {
+				agentSection.Height(58).Shrink(0)
+			} else {
+				agentSection.Grow(1).Basis(0)
+			}
+			agentSection.Children(func() {
 				w.sidebarSectionHeader(c, "Agents", len(agents), p, func() {
 					w.attentionButton(c, v.Agents, p)
 					w.agentViewToggle(c, p)
@@ -261,6 +282,9 @@ func (w *Window) sidebarMenu(c *native.Context, p design.Palette) {
 		w.popoverPanel(c, panel, p)
 		panel.Children(func() {
 			w.sidebarMenuItem(c, p, "settings", icons.Settings, "Settings", func() { w.Dispatch("settings") })
+			if w.hooks.ManageMachines != nil {
+				w.sidebarMenuItem(c, p, "add-ssh-machine", icons.Globe, "Add SSH Machine…", w.hooks.ManageMachines)
+			}
 			w.sidebarMenuItem(c, p, "menu-help", icons.Keyboard, "Keyboard reference", func() { w.Dispatch("help") })
 			w.sidebarMenuItem(c, p, "menu-reload", icons.RotateCw, "Reload configuration", func() { w.Dispatch("reload_config") })
 			w.sidebarMenuItem(c, p, "menu-detach", icons.Unplug, "Detach window", func() { w.Dispatch("detach") })
@@ -422,59 +446,74 @@ func (w *Window) workspaceStatus(c *native.Context, row app.WorkspaceRow, p desi
 	statusMark(c, "workspace:"+row.ID, row.Status, 10, p)
 }
 
-// workspace is one space on the shared two-line grid: name and agent state
-// on top; branch, ahead/behind and listening ports beneath.
-func (w *Window) workspace(c *native.Context, row app.WorkspaceRow, p design.Palette) {
-	native.Column(c.Key("workspace:"+row.ID)).FillWidth().Padding(0, 0, 0, float32(row.Depth*14)).Children(func() {
-		button := native.ButtonBase(c.Key("select:"+row.ID)).FillWidth().MinWidth(0).Radius(w.shape.Row).Padding(6, sidebarRowInset).Label(workspaceDescription(row)).Selected(row.Selected)
-		w.sidebarRowStyle(button, row.Selected, p)
+func (w *Window) workspace(c *native.Context, row app.WorkspaceRow, p design.Palette, machine *herdr.Machine) {
+	active := machine == nil || machine.ID == w.machine.ID
+	selected := active && row.Selected
+	machineID := w.machine.ID
+	indent := float32(row.Depth * 14)
+	if machine != nil {
+		machineID = machine.ID
+		indent += 12
+	}
+	open := func() {
+		if machine != nil {
+			w.hooks.SelectMachineWorkspace(*machine, row.ID)
+		} else {
+			w.app.SelectWorkspace(row.ID)
+		}
+		w.BlurInput()
+	}
+	native.Column(c.Key("workspace:"+row.ID)).FillWidth().Padding(0, 0, 0, indent).Children(func() {
+		button := native.ButtonBase(c.Key("select:"+row.ID)).FillWidth().MinWidth(0).Height(28).Radius(w.shape.Row).Padding(0, sidebarRowInset).Label(workspaceDescription(row)).Selected(selected)
+		w.sidebarRowStyle(button, selected, p)
 		button.Children(func() {
-			native.Row(c).FillWidth().MinHeight(32).AlignItems(native.Center).Children(func() {
-				native.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-					native.Row(c).FillWidth().Gap(6).AlignItems(native.Center).Children(func() {
-						native.Text(c, row.Name).FontSize(13).FontWeight(500).SingleLine().Grow(1).MinWidth(0).TextColor(p.Text)
-						w.workspaceStatus(c, row, p)
+			native.Row(c).FillWidth().Gap(6).AlignItems(native.Center).Children(func() {
+				if agentRank(row.Status) < 3 {
+					w.workspaceStatus(c, row, p)
+				} else {
+					native.Box(c).Size(7, 7).Shrink(0).Radius(2).Background(p.Tertiary.Alpha(.58))
+				}
+				native.Text(c, row.Name).FontSize(13).FontWeight(500).SingleLine().Grow(1).MinWidth(0).TextColor(p.Text)
+				if row.Branch != "" {
+					native.Text(c, row.Branch).FontSize(11).TextColor(p.Secondary).SingleLine().MinWidth(0).MaxWidth(w.sidebarWidth * .32).Shrink(1)
+				}
+				if row.Ahead > 0 {
+					native.Text(c, fmt.Sprintf("↑%d", row.Ahead)).FontSize(11).TextColor(p.Success).Shrink(0)
+				}
+				if row.Behind > 0 {
+					native.Text(c, fmt.Sprintf("↓%d", row.Behind)).FontSize(11).TextColor(p.Warning).Shrink(0)
+				}
+				if len(row.Ports) > 0 {
+					native.Row(c.Key("ports:" + row.ID)).Shrink(0).Gap(3).AlignItems(native.Center).Label("Listening ports for " + row.Name + ": " + portsLabel(row.Ports)).Children(func() {
+						native.Icon(c, icons.Globe).Size(10, 10).TextColor(p.Success)
+						native.Text(c, portsSummary(row.Ports)).FontSize(11).SingleLine().TextColor(p.Success)
 					})
-					if row.Branch == "" && len(row.Ports) == 0 {
-						return
-					}
-					native.Row(c).FillWidth().Gap(6).AlignItems(native.Center).Children(func() {
-						native.Text(c, row.Branch).FontSize(11).TextColor(p.Secondary).SingleLine().Grow(1).MinWidth(0)
-						if row.Ahead > 0 {
-							native.Text(c, fmt.Sprintf("↑%d", row.Ahead)).FontSize(11).TextColor(p.Success).Shrink(0)
-						}
-						if row.Behind > 0 {
-							native.Text(c, fmt.Sprintf("↓%d", row.Behind)).FontSize(11).TextColor(p.Warning).Shrink(0)
-						}
-						if len(row.Ports) > 0 {
-							label := portsLabel(row.Ports)
-							native.Row(c.Key("ports:" + row.ID)).Shrink(0).Gap(3).AlignItems(native.Center).Label("Listening ports for " + row.Name + ": " + label).Children(func() {
-								native.Icon(c, icons.Globe).Size(10, 10).TextColor(p.Success)
-								native.Text(c, portsSummary(row.Ports)).FontSize(11).SingleLine().TextColor(p.Success)
-							})
-						}
-					})
-				})
+				}
 			})
 		})
-		button.ContextMenu(func(m *native.Menu) { w.workspaceMenu(m, row) })
+		button.ContextMenu(func(m *native.Menu) {
+			if machineID == w.machine.ID {
+				w.workspaceMenu(m, row)
+			} else if m.Item("Open").Chosen() {
+				open()
+			}
+		})
 		// Rows reorder by dragging one onto another, as Herdr's sidebar
 		// does; worktrees stay under their workspace, so only top rows drag.
-		if row.Depth == 0 && w.sidebarFilter == "" {
-			button.Drag(workspaceDrag{row.ID})
-			if over, ok := native.DragOver[workspaceDrag](button); ok && over.ID != row.ID {
+		if active && machineID == "" && row.Depth == 0 && w.sidebarFilter == "" {
+			button.Drag(workspaceDrag{ID: row.ID, MachineID: machineID})
+			if over, ok := native.DragOver[workspaceDrag](button); ok && over.MachineID == machineID && over.ID != row.ID {
 				button.Border(2, p.Focus)
 			}
-			if dropped, ok := native.Drop[workspaceDrag](button); ok {
+			if dropped, ok := native.Drop[workspaceDrag](button); ok && dropped.MachineID == w.machine.ID && machineID == w.machine.ID {
 				w.reorderWorkspace(dropped.ID, row.ID)
 			}
 		}
-		if button.DoubleClicked() {
-			w.app.SelectWorkspace(row.ID)
+		if button.DoubleClicked() && active {
+			open()
 			w.Dispatch("rename_workspace")
 		} else if button.Clicked() {
-			w.app.SelectWorkspace(row.ID)
-			w.BlurInput()
+			open()
 		}
 	})
 }

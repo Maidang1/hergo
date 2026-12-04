@@ -106,7 +106,7 @@ func (w *Window) canExtra(action string, v app.View) bool {
 	case "apply_layout":
 		return w.extra.ApplyLayout != nil && w.extra.LayoutNames != nil && len(w.extra.LayoutNames()) > 0
 	case "agent_view_next":
-		return w.extra.AgentView != nil
+		return w.machine.ID != "" || w.extra.AgentView != nil
 	}
 	return true
 }
@@ -346,7 +346,7 @@ func (w *Window) syncAgentWatch() {
 // than the selected one, through a pane inside it, as the server's request
 // identity needs one.
 func (w *Window) targetOperation(action, workspaceID, tabID string) (session.Operation, bool) {
-	if w.terminal == nil || w.terminal.session == nil {
+	if w.terminal == nil || w.terminal.session == nil || !w.remoteAction(action) {
 		return session.Operation{}, false
 	}
 	p := w.terminal.session.Latest()
@@ -464,7 +464,7 @@ func (w *Window) movePaneToTab(paneID, tabID string) {
 
 // workspaceDrag and tabDrag are what the sidebar rows and the tab pills
 // drag, so that each only takes its own kind.
-type workspaceDrag struct{ ID string }
+type workspaceDrag struct{ ID, MachineID string }
 type tabDrag struct{ ID string }
 
 // shareReminder repeats a reminder in Herdr's clients when asked to.
@@ -487,6 +487,9 @@ func (w *Window) syncWindowTitle(v app.View) {
 			title += " · " + name
 		}
 		title += " — Hergo"
+	}
+	if w.machine.ID != "" {
+		title = machineName(w.machine) + " · " + title
 	}
 	if title != w.title {
 		w.title = title

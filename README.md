@@ -20,6 +20,7 @@ Hergo 取名自 **Her**dr 与 my**go**，使用 Go 和 [mygo](https://github.com
 
 - **管理工作区**：浏览 [Herdr](https://github.com/herdrdev/herdr) 会话、工作区与 Git 工作树，查看分支、领先与落后提交数和本地监听端口。
 - **使用多窗格终端**：新建与切换标签，水平或垂直分屏，调整比例、方向聚焦、放大窗格，并保存和恢复标签布局。
+- **连接 SSH 工作区**：主窗口的 Spaces 同时展示本机和远端工作区。点击工作区可直接打开它的原生标签和窗格。
 - **查看代码改动**：浏览未提交改动和最近 100 条提交，使用单栏或左右对照 diff、语法高亮、搜索及手动刷新。
 - **跟进 AI 编程助手**：按工作区查看 agent 状态与详情，发送 prompt、启动 agent，以及设置停止提醒或输出匹配提醒。
 - **整理会话**：拖拽排序工作区与标签，将窗格移到其他标签或工作区，筛选全部、需要处理或工作中的 agent。
@@ -224,7 +225,13 @@ npm run icons
 
 Windows IME、AltGr、DPI，Linux X11/Wayland 与 IME，以及 macOS 系统 IME、真实鼠标和 VoiceOver 等仍需实机验收。Windows 终端通过原生 endpoint 渲染，不支持内联图像。
 
-SSH 机器入口使用 Herdr 交互式客户端，不会将远程工作区投射进原生侧栏；远程连接与 Windows 命令终端尚未实机验证。会话恢复设置会修改 Herdr 的 `config.toml`，仅在下次启动 Herdr 时生效；开启终端历史保存时，请留意其中可能包含的敏感内容。
+### SSH 工作区
+
+从侧栏底部的 **… → Add SSH Machine…** 添加机器，填写 SSH Host 别名、`user@host` 或 `ssh://user@host:port`。显示名称可选，会话默认为 `default`。Herdr 在交互式终端中处理设置。已启用的机器会在 **Spaces** 下显示各自的工作区，点击目录即可打开。右键点击机器分组可断开连接，远端会话和进程继续运行。
+
+原生 SSH 支持 macOS、Linux 和 Windows（需安装 OpenSSH 客户端）连接 macOS 或 Linux 主机。连接沿用 OpenSSH 的主机密钥验证和密钥认证。使用带口令的私钥时，可以先将密钥加载到 ssh-agent。需要交互式认证时，可通过 **Settings → Machines → Open in Terminal…** 打开 Herdr。远端文件、Git diff 和端口信息暂未接入。
+
+会话恢复设置会修改 Herdr 的 `config.toml`，仅在下次启动 Herdr 时生效。开启终端历史保存时，请留意其中可能包含的敏感内容。
 
 ## 许可证与致谢
 

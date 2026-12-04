@@ -39,7 +39,7 @@ type MachineCatalog struct {
 	StatusError string
 	Sessions    []LocalSession
 }
-type MachineCommand struct{ Action, ID, Value, Session string }
+type MachineCommand struct{ Action, ID, Value, Session, Label string }
 
 func CatalogEnvironment(inherited []string) []string {
 	env := make([]string, 0, len(inherited))
@@ -109,6 +109,12 @@ func MachineArguments(command MachineCommand) ([]string, error) {
 			break
 		}
 		args := []string{"machine", "add", value}
+		if label := strings.TrimSpace(command.Label); label != "" {
+			if !safe(label) {
+				break
+			}
+			args = append(args, "--label", label)
+		}
 		if command.Session != "" {
 			if !safe(command.Session) {
 				break

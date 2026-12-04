@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
-
-	"github.com/Maidang1/hergo/internal/localipc"
 )
 
 // AgentDetails follows protocol 22's AgentInfo, independently of pane labels.
@@ -259,7 +257,7 @@ func WaitForOutput(ctx context.Context, target Target, pane string, watch Output
 	}
 	ctx, cancel := context.WithTimeout(ctx, watch.Timeout+time.Second)
 	defer cancel()
-	conn, err := localipc.DialContext(ctx, target.Socket)
+	conn, err := target.dialAPI(ctx)
 	if err != nil {
 		return result, err
 	}

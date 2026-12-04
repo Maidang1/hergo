@@ -2,12 +2,14 @@
 package ui
 
 import (
+	"context"
 	"time"
 
 	"strings"
 
 	"github.com/Maidang1/hergo/internal/app"
 	"github.com/Maidang1/hergo/internal/design"
+	"github.com/Maidang1/hergo/internal/herdr"
 	"github.com/Maidang1/hergo/internal/icons"
 	"github.com/Maidang1/hergo/internal/input"
 	"github.com/Maidang1/hergo/internal/session"
@@ -18,6 +20,11 @@ type Window struct {
 	app                 *app.App
 	hooks               ActionHooks
 	commandSurfaceState *commandSurfaceState
+	commandContext      context.Context
+	commandPost         func(func())
+	machine             herdr.Machine
+	machineGeneration   uint64
+	collapsedMachines   map[string]bool
 	retry               func()
 	hidden              bool
 	terminal            *terminalPanel
@@ -192,6 +199,8 @@ func (w *Window) View(c *native.Context) {
 		if w.sidebarVisible {
 			w.sidebar(c, v, p)
 		}
+		// A sidebar row can change the selected machine during this build.
+		v = w.currentView()
 		main := native.Column(c.Key("main-area")).Grow(1).MinWidth(0).AlignItems(native.Stretch)
 		main.Children(func() {
 			// One white panel holds the toolbar and the terminals, as a Mac
@@ -214,6 +223,9 @@ func (w *Window) View(c *native.Context) {
 						native.Text(c, v.Error).TextColor(p.Danger).Grow(1)
 						if native.Button(c, "Retry").Label("Retry connection").Clicked() && w.retry != nil {
 							w.retry()
+						}
+						if w.machine.ID != "" {
+							w.remoteRecovery(c, v)
 						}
 					})
 					if !v.Updated.IsZero() {
@@ -250,6 +262,12 @@ func (w *Window) content(c *native.Context, v app.View, p design.Palette) {
 			return
 		}
 		title, detail := "Connecting to Herdr…", "Waiting for the local session."
+		if w.machine.ID != "" {
+			detail = "Connecting to " + machineName(w.machine) + " over SSH."
+			if v.State == session.Connecting {
+				title = "Connecting over SSH…"
+			}
+		}
 		if v.State == session.Ready {
 			title = "No workspaces"
 			detail = "Press the prefix then Shift+N to create a workspace."
@@ -260,7 +278,19 @@ func (w *Window) content(c *native.Context, v app.View, p design.Palette) {
 			title = "Connection interrupted"
 			detail = "Your session will appear when the connection is restored."
 		}
-		native.Column(c).Grow(1).FillWidth().Center().Gap(8).Padding(24).Children(func() { native.Text(c, title).FontSize(16).Bold(); native.Text(c, detail).TextColor(p.Secondary) })
+		native.Column(c).Grow(1).FillWidth().Center().Gap(8).Padding(24).Children(func() {
+			native.Text(c, title).FontSize(16).Bold()
+			native.Text(c, detail).TextColor(p.Secondary)
+			if w.machine.ID != "" && v.State != session.Ready {
+				label := "Disconnect"
+				if v.State == session.Connecting {
+					label = "Cancel"
+				}
+				if native.Button(c, label).Clicked() && w.hooks.DisconnectMachine != nil {
+					w.hooks.DisconnectMachine(w.machine.ID)
+				}
+			}
+		})
 		return
 	}
 	if w.terminal != nil {

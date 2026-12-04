@@ -117,7 +117,7 @@ func TestWatchLaneCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
 	go func() {
-		_, e := WaitForOutput(ctx, Target{path}, "pane", OutputWatch{Text: "done.*", Regex: true, Timeout: time.Minute})
+		_, e := WaitForOutput(ctx, Target{Socket: path}, "pane", OutputWatch{Text: "done.*", Regex: true, Timeout: time.Minute})
 		result <- e
 	}()
 	select {
@@ -126,7 +126,7 @@ func TestWatchLaneCancel(t *testing.T) {
 		t.Fatal("wait not connected")
 	}
 	var pong struct{ Type string }
-	if err = Call(context.Background(), Target{path}, "ping", nil, &pong); err != nil || pong.Type != "pong" {
+	if err = Call(context.Background(), Target{Socket: path}, "ping", nil, &pong); err != nil || pong.Type != "pong" {
 		t.Fatalf("ordinary request blocked: %v", err)
 	}
 	cancel()
@@ -166,7 +166,7 @@ func TestRenameAgentRejectsReplacedTerminal(t *testing.T) {
 		bufio.NewReader(conn).ReadBytes('\n')
 		json.NewEncoder(conn).Encode(map[string]any{"id": "m0-1", "result": map[string]any{"type": "agent_info", "agent": map[string]any{"pane_id": "pane", "terminal_id": "replacement", "agent": "codex"}}})
 	}()
-	err = RenameAgentTerminal(context.Background(), Target{path}, "pane", "original", nil, func() bool { return true })
+	err = RenameAgentTerminal(context.Background(), Target{Socket: path}, "pane", "original", nil, func() bool { return true })
 	if err == nil {
 		t.Fatal("renamed replacement terminal")
 	}

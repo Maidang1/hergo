@@ -42,6 +42,9 @@ func (w *Window) toolbar(c *native.Context, v app.View, p design.Palette) {
 				w.Dispatch("toggle_sidebar")
 			}
 			native.Box(c).Width(4).Shrink(0)
+			if w.machine.ID != "" {
+				native.Text(c, machineName(w.machine)).SingleLine().MaxWidth(130).TextColor(p.Secondary).Padding(0, 5)
+			}
 		}
 		for i, tab := range v.Tabs {
 			if i > 0 && !tab.Selected && !v.Tabs[i-1].Selected {

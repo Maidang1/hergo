@@ -12,6 +12,7 @@ import (
 type Notice struct {
 	Kind, Title, Body, WorkspaceID, TabID, PaneID, Position string
 	Received                                                time.Time
+	TargetID                                                uint64
 }
 
 // Toast is the notice on screen and how long it has left there.

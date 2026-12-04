@@ -135,7 +135,7 @@ func bindingMatchesPublication(binding terminalhost.Binding, spec terminalhost.S
 	return ok && pane.TerminalID == binding.TerminalID && pane.TerminalID == spec.TerminalID
 }
 func (w *Window) operation(kind session.OperationKind, direction string) (session.Operation, bool) {
-	if w.terminal == nil || w.terminal.session == nil {
+	if w.terminal == nil || w.terminal.session == nil || !w.remoteReady() {
 		return session.Operation{}, false
 	}
 	v := w.currentView()
@@ -163,6 +163,9 @@ func actionKind(action string) session.OperationKind {
 	return 0
 }
 func (w *Window) Can(action string) bool {
+	if !w.remoteAction(action) {
+		return false
+	}
 	// The native close shortcut returns from Changes even if the session
 	// disconnected while the preview was open.
 	if action == "close_pane" && w.changes.open {

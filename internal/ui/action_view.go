@@ -135,6 +135,9 @@ func (w *Window) notificationToast(c *native.Context, p design.Palette) {
 // OpenNotice selects the most specific place a notice names, as opening
 // its toast or system notification does.
 func (w *Window) OpenNotice(n app.Notice) {
+	if n.TargetID != 0 && n.TargetID != w.app.Publication().TargetID {
+		return
+	}
 	switch {
 	case n.PaneID != "":
 		w.selectShortcutPane(n.PaneID)

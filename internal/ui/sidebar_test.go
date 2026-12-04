@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/Maidang1/hergo/internal/app"
 	"github.com/Maidang1/hergo/internal/design"
+	"github.com/Maidang1/hergo/internal/herdr"
 	"github.com/Maidang1/hergo/internal/session"
 	"github.com/Maidang1/hergo/internal/sidebarinfo"
 	native "github.com/egoist/mygo/ui"
@@ -72,6 +73,55 @@ func TestSidebarFilterNarrowsSpacesAndAgents(t *testing.T) {
 	}
 	if w.sidebarFilterOn {
 		t.Fatal("escape did not deactivate the filter")
+	}
+}
+
+func TestSidebarShowsMachinesTogetherAndOpensExactWorkspace(t *testing.T) {
+	w := workspaceSidebarFixture(t)
+	remote := herdr.Machine{ID: "cage", Label: "cage", Enabled: true}
+	w.settings.machines.catalog.Machines = []herdr.Machine{remote}
+	localView := w.currentView()
+	remoteView := app.View{State: session.Ready, Rows: []app.WorkspaceRow{
+		{ID: "w", Name: "Remote project", Branch: "remote/main", Selected: true},
+	}}
+	var opened herdr.Machine
+	var workspace string
+	w.SetActionHooks(ActionHooks{
+		MachineView: func(id string) app.View { return remoteView },
+		SelectMachineWorkspace: func(machine herdr.Machine, id string) {
+			opened, workspace = machine, id
+		},
+	})
+	tester := native.NewTester(func(c *native.Context) { w.sidebar(c, localView, design.Colors(false)) }, 248, 720)
+	for _, label := range []string{"This computer", "cage", "Repo", "Remote project", "remote/main"} {
+		if !tester.HasText(label) {
+			t.Fatalf("missing %q from machine groups: %v", label, tester.Texts())
+		}
+	}
+	if bounds, ok := tester.Find("Remote project · remote/main · Unknown"); !ok || bounds.H > 30 {
+		t.Fatalf("remote workspaces should use a compact row, got %+v", bounds)
+	}
+	if err := tester.Click("Remote project · remote/main · Unknown"); err != nil {
+		t.Fatal(err)
+	}
+	if opened.ID != remote.ID || workspace != "w" {
+		t.Fatalf("opened %s/%s instead of the remote workspace", opened.ID, workspace)
+	}
+	if err := tester.Click("Collapse cage"); err != nil {
+		t.Fatal(err)
+	}
+	tester.Frame()
+	if tester.HasText("Remote project") || !tester.HasText("Repo") {
+		t.Fatal("collapsing cage should hide only its own workspaces")
+	}
+	if err := tester.Click("Filter spaces"); err != nil {
+		t.Fatal(err)
+	}
+	tester.Frame()
+	tester.Type("remote/main")
+	tester.Frame()
+	if !tester.HasText("Remote project") || tester.HasText("Repo") {
+		t.Fatal("search should reach a collapsed machine and filter the other groups")
 	}
 }
 

@@ -2,15 +2,38 @@
 package herdr
 
 import (
+	"context"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
+
+	"github.com/Maidang1/hergo/internal/localipc"
 )
 
-type Target struct{ Socket string }
+type Target struct {
+	Socket string
+	remote *sshConnection
+}
+
+func (t Target) Remote() bool { return t.remote != nil }
+
+func (t Target) dialAPI(ctx context.Context) (net.Conn, error) {
+	if t.remote != nil {
+		return t.remote.dial(ctx, "remote-api-bridge")
+	}
+	return localipc.DialContext(ctx, t.Socket)
+}
+
+func (t Target) DialSurface(ctx context.Context) (net.Conn, error) {
+	if t.remote == nil {
+		return nil, fmt.Errorf("SSH surface requires a remote target")
+	}
+	return t.remote.dial(ctx, "remote-client-bridge")
+}
 
 var sessionName = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
 
@@ -40,7 +63,7 @@ func ResolveTarget(explicit, home string, getenv func(string) string) (Target, e
 // Attach uses argv, never a shell. Drop inherited caller identity so a
 // child targeting another session cannot accidentally address its parent pane.
 func (t Target) Attach(binary, terminalID string, inherited []string) ([]string, []string, error) {
-	if binary == "" || terminalID == "" || strings.HasPrefix(terminalID, "-") || t.Socket == "" {
+	if t.Remote() || binary == "" || terminalID == "" || strings.HasPrefix(terminalID, "-") || t.Socket == "" {
 		return nil, nil, fmt.Errorf("attach requires executable, terminal ID and socket")
 	}
 	env := make([]string, 0, len(inherited)+1)

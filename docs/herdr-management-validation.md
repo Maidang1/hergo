@@ -13,6 +13,8 @@ Validation on macOS with Herdr 0.9.5:
 
 Final ordinary review findings were fixed: TOML edits now target parsed boolean byte ranges and preserve multiline strings; output reminders from Details retain the displayed pane target; Details and command surfaces are mutually exclusive. Regression checks cover multiline configuration content and reminder targeting.
 
-Remote access currently opens Herdr's interactive terminal client within the main window. It does not render remote workspaces in the native sidebar. Live SSH access, installed-plugin mutations, successful naming of a real coding agent and Windows command surfaces were not physically exercised. Restore session references indicate available metadata, not a guarantee of successful restore.
+Native SSH was subsequently validated from a macOS test build against Herdr 0.9.5 over a local OpenSSH server using isolated profiles and sessions. The main window switched between local and SSH workspaces, created a remote tab, sent terminal text, added a profile and connected automatically, and recovered with Retry after the remote daemon stopped. The opt-in SSH integration test covers both a Host alias and an SSH URL with a port, API events, terminal input and detaching while a remote tab survives.
+
+Installed-plugin mutations, naming a real coding agent and Windows command surfaces still require live validation. Restore session references show the available metadata.
 
 No real user configuration, machine profiles or existing daemon sessions were modified during validation. No commit or release was created.

@@ -51,7 +51,7 @@ func (w *Window) workspaceMenu(m *native.Menu, row app.WorkspaceRow) {
 		if m.Item("Copy Path").Disabled(w.hooks.WriteClipboard == nil).Chosen() {
 			w.shortcutError(w.hooks.WriteClipboard(row.Path))
 		}
-		if m.Item(revealPathLabel(runtime.GOOS)).Disabled(w.hooks.RevealPath == nil).Chosen() {
+		if w.machine.ID == "" && m.Item(revealPathLabel(runtime.GOOS)).Disabled(w.hooks.RevealPath == nil).Chosen() {
 			w.hooks.RevealPath(row.Path)
 		}
 	}

@@ -114,6 +114,17 @@ func (s *surfaceBackend) status() Status {
 }
 func (s *surfaceBackend) run() {
 	defer close(s.done)
+	if c := s.h.cfg.RemoteSurface; c != nil {
+		c.SetChanged(func() { s.signal(); s.h.changed() })
+		s.publish(c, nil)
+		err := s.connected(c)
+		c.Close()
+		s.publish(nil, err)
+		if s.ctx.Err() == nil && s.h.cfg.SurfaceLost != nil {
+			s.h.cfg.SurfaceLost(err)
+		}
+		return
+	}
 	for s.ctx.Err() == nil {
 		// Do not connect or acquire geometry before a visible tab is selected.
 		if s.selection().tab == "" {
@@ -199,6 +210,9 @@ func (s *surfaceBackend) connected(c *endpoint.Client) error {
 			return s.ctx.Err()
 		case <-s.wake:
 		case input := <-s.inputs:
+			if !s.acceptInput() {
+				continue
+			}
 			// A key queued before a tab switch or pane retirement must not be
 			// delivered later to a hidden pane or a newly reconnected process.
 			if input.selection != applied || input.connection != c || s.selection() != applied || input.binding.TerminalID == "" {
@@ -225,6 +239,10 @@ func (s *surfaceBackend) connected(c *endpoint.Client) error {
 		}
 	}
 	return s.ctx.Err()
+}
+
+func (s *surfaceBackend) acceptInput() bool {
+	return s.h.cfg.RemoteSurface == nil || s.h.cfg.AcceptRemoteInput == nil || s.h.cfg.AcceptRemoteInput()
 }
 
 type surfaceInstance struct {
@@ -300,6 +318,9 @@ func (p *surfaceInstance) View(c *ui.Context) ui.Element {
 	return el
 }
 func (p *surfaceInstance) enqueue(event endpoint.PaneEvent) {
+	if !p.backend.acceptInput() {
+		return
+	}
 	if p.closed.Load() || len(event) == 0 || p.frame == nil {
 		return
 	}

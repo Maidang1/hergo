@@ -50,7 +50,7 @@ func fakeServer(t *testing.T, reply func(method string, params json.RawMessage) 
 			}()
 		}
 	}()
-	return Target{path}, methods
+	return Target{Socket: path}, methods
 }
 
 func TestAgentPromptAndWait(t *testing.T) {
