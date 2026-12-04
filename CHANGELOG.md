@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.24
+
+- Open saved SSH machines in Hergo's native workspace view. Remote tabs and panes run on the selected host, and disconnecting leaves the remote session running.
+- Show local and SSH workspaces together under Spaces. Click a workspace to open it directly, collapse machine groups independently, and search across machines. Compact rows show the workspace name, branch, and sync status on one line.
+
 ## 0.0.23
 
 - Fix the macOS release step, which expected the disk image name used before mygo v0.7.4.
