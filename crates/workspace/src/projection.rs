@@ -1,7 +1,7 @@
 //! Pure workspace, machine-group, and agent sidebar projection built from
 //! [`WorkspaceDoc`] and [`TerminalSnapshot`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::doc::{Space, WorkspaceDoc, Worktree};
 use crate::machine::{MachineInfo, MachineState};
@@ -64,6 +64,12 @@ pub struct PaneProjection {
     pub program_state: Option<ProgramState>,
     pub status_kind: Option<String>,
     pub status_msg: String,
+    pub progress: Option<u8>,
+    pub turn: u64,
+    pub status_ms: Option<u64>,
+    pub first_message_error: Option<String>,
+    pub keep: bool,
+    pub parent: Option<String>,
     pub cwd: String,
     pub is_live: bool,
     pub is_focused: bool,
@@ -128,11 +134,22 @@ pub struct AgentProjection {
     pub space_id: Option<String>,
     pub space_name: Option<String>,
     pub machine: Option<String>,
+    pub parent: Option<String>,
+    pub depth: usize,
+    pub children_count: usize,
     pub title: String,
     pub agent_name: String,
     pub program_state: Option<ProgramState>,
     pub status_kind: Option<String>,
     pub status_msg: String,
+    pub progress: Option<u8>,
+    pub turn: u64,
+    pub status_ms: Option<u64>,
+    pub first_message_error: Option<String>,
+    pub keep: bool,
+    pub labels: BTreeMap<String, String>,
+    pub template: Option<String>,
+    pub records_count: usize,
     pub cwd: String,
     pub is_live: bool,
     pub unread: bool,
@@ -192,27 +209,44 @@ impl AppProjection {
                     .map(|(id, name)| (Some(id.clone()), Some(name.clone())))
                     .unwrap_or((None, None));
                 let status = terminal.status.as_ref();
+                let first_message_error = terminal
+                    .first_message
+                    .as_ref()
+                    .filter(|fm| !fm.sent)
+                    .map(|fm| {
+                        fm.reason
+                            .clone()
+                            .filter(|r| !r.trim().is_empty())
+                            .unwrap_or_else(|| "Initial template message was not delivered".into())
+                    });
                 agents.push(AgentProjection {
                     address: terminal.address.clone(),
                     space_id,
                     space_name,
                     machine: terminal.machine().map(str::to_owned),
+                    parent: terminal.parent.clone(),
+                    depth: 0,
+                    children_count: 0,
                     title: terminal.display_title().to_owned(),
                     agent_name,
                     program_state: terminal.program_state(),
                     status_kind: status.and_then(|s| s.kind.clone()),
                     status_msg: status.map(|s| s.msg.clone()).unwrap_or_default(),
-                    cwd: terminal.cwd.clone(),
+                    progress: status.and_then(|s| s.progress),
+                    turn: terminal.turn,
+                    status_ms: terminal.status_ms,
+                    first_message_error,
+                    keep: terminal.keep,
+                    labels: terminal.labels.clone(),
+                    template: terminal.template.clone(),
+                    records_count: terminal.records.len(),
+                    cwd: effective_cwd(terminal).to_owned(),
                     is_live: terminal.is_live(),
                     unread: unread_addresses.iter().any(|a| a == &terminal.address),
                 });
             }
         }
-        agents.sort_by(|a, b| {
-            agent_sort_rank(a)
-                .cmp(&agent_sort_rank(b))
-                .then_with(|| a.address.cmp(&b.address))
-        });
+        let agents = order_agents_tree(agents);
 
         let total_attention = counts.attention + unread_addresses.len();
         Self {
@@ -269,6 +303,16 @@ fn path_basename(path: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Returns `foreground.cwd` when non-empty, otherwise falls back to launch `cwd`.
+#[must_use]
+pub fn effective_cwd(term: &Terminal) -> &str {
+    term.foreground
+        .as_ref()
+        .map(|fg| fg.cwd.as_str())
+        .filter(|cwd| !cwd.trim().is_empty())
+        .unwrap_or(&term.cwd)
+}
+
 /// Resolves the active working directory of `space` from pinned worktree metadata
 /// or live terminal snapshots (active pane focus -> active tab panes -> all panes -> fallback worktree).
 #[must_use]
@@ -286,10 +330,11 @@ pub fn live_space_cwd(space: &Space, snapshot: &TerminalSnapshot) -> Option<Stri
         .chain(active_layout.panes())
         .chain(space.all_panes())
     {
-        if let Some(term) = snapshot.terminal(addr)
-            && !term.cwd.trim().is_empty()
-        {
-            return Some(term.cwd.clone());
+        if let Some(term) = snapshot.terminal(addr) {
+            let cwd = effective_cwd(term);
+            if !cwd.trim().is_empty() {
+                return Some(cwd.to_owned());
+            }
         }
     }
     space
@@ -346,6 +391,12 @@ fn project_space(
         let is_unread = unread_addresses.iter().any(|a| a == address);
         if let Some(term) = term {
             let status = term.status.as_ref();
+            let first_message_error = term.first_message.as_ref().filter(|fm| !fm.sent).map(|fm| {
+                fm.reason
+                    .clone()
+                    .filter(|r| !r.trim().is_empty())
+                    .unwrap_or_else(|| "Initial template message was not delivered".into())
+            });
             panes.push(PaneProjection {
                 address: address.to_owned(),
                 title: term.display_title().to_owned(),
@@ -353,7 +404,13 @@ fn project_space(
                 program_state: term.program_state(),
                 status_kind: status.and_then(|s| s.kind.clone()),
                 status_msg: status.map(|s| s.msg.clone()).unwrap_or_default(),
-                cwd: term.cwd.clone(),
+                progress: status.and_then(|s| s.progress),
+                turn: term.turn,
+                status_ms: term.status_ms,
+                first_message_error,
+                keep: term.keep,
+                parent: term.parent.clone(),
+                cwd: effective_cwd(term).to_owned(),
                 is_live: term.is_live(),
                 is_focused: focused.as_deref() == Some(address),
                 is_zoomed: zoomed.as_deref() == Some(address),
@@ -369,6 +426,12 @@ fn project_space(
                 program_state: None,
                 status_kind: None,
                 status_msg: String::new(),
+                progress: None,
+                turn: 0,
+                status_ms: None,
+                first_message_error: None,
+                keep: false,
+                parent: None,
                 cwd: String::new(),
                 is_live: false,
                 is_focused: focused.as_deref() == Some(address),
@@ -570,6 +633,95 @@ fn group_by_repo(spaces: &[SpaceProjection]) -> Vec<RepoGroup> {
     repos
 }
 
+fn order_agents_tree(mut agents: Vec<AgentProjection>) -> Vec<AgentProjection> {
+    if agents.is_empty() {
+        return agents;
+    }
+    agents.sort_by(|a, b| {
+        agent_sort_rank(a)
+            .cmp(&agent_sort_rank(b))
+            .then_with(|| a.address.cmp(&b.address))
+    });
+    let known: BTreeSet<String> = agents.iter().map(|a| a.address.clone()).collect();
+    let mut by_addr: BTreeMap<String, AgentProjection> =
+        agents.into_iter().map(|a| (a.address.clone(), a)).collect();
+    let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut roots: Vec<String> = Vec::new();
+    for (addr, agent) in &by_addr {
+        if let Some(parent) = agent.parent.as_deref()
+            && parent != addr
+            && known.contains(parent)
+        {
+            children
+                .entry(parent.to_owned())
+                .or_default()
+                .push(addr.clone());
+        } else {
+            roots.push(addr.clone());
+        }
+    }
+    let cmp_addr = |a: &String, b: &String, map: &BTreeMap<String, AgentProjection>| {
+        let pa = &map[a];
+        let pb = &map[b];
+        agent_sort_rank(pa)
+            .cmp(&agent_sort_rank(pb))
+            .then_with(|| pa.address.cmp(&pb.address))
+    };
+    roots.sort_by(|a, b| cmp_addr(a, b, &by_addr));
+    for list in children.values_mut() {
+        list.sort_by(|a, b| cmp_addr(a, b, &by_addr));
+    }
+
+    let mut ordered = Vec::with_capacity(by_addr.len());
+    let mut visited = BTreeSet::new();
+
+    fn visit(
+        addr: &str,
+        depth: usize,
+        by_addr: &mut BTreeMap<String, AgentProjection>,
+        children: &BTreeMap<String, Vec<String>>,
+        visited: &mut BTreeSet<String>,
+        ordered: &mut Vec<AgentProjection>,
+    ) {
+        if !visited.insert(addr.to_owned()) {
+            return;
+        }
+        let child_list = children.get(addr).cloned().unwrap_or_default();
+        if let Some(mut item) = by_addr.remove(addr) {
+            item.depth = depth;
+            item.children_count = child_list.len();
+            ordered.push(item);
+        }
+        for child in child_list {
+            visit(&child, depth + 1, by_addr, children, visited, ordered);
+        }
+    }
+
+    for root in roots {
+        visit(
+            &root,
+            0,
+            &mut by_addr,
+            &children,
+            &mut visited,
+            &mut ordered,
+        );
+    }
+    // Safety net for any disconnected cycles among non-root agents.
+    let remaining: Vec<String> = by_addr.keys().cloned().collect();
+    for addr in remaining {
+        visit(
+            &addr,
+            0,
+            &mut by_addr,
+            &children,
+            &mut visited,
+            &mut ordered,
+        );
+    }
+    ordered
+}
+
 fn agent_sort_rank(agent: &AgentProjection) -> (u8, bool) {
     let rank = match &agent.program_state {
         Some(ProgramState::Blocked) => 0,
@@ -607,7 +759,7 @@ fn tab_detail(term: &Terminal, space_name: &str) -> Option<String> {
             return Some(proc_name.to_owned());
         }
     }
-    let dir = term.cwd.trim().trim_end_matches(['/', '\\']);
+    let dir = effective_cwd(term).trim().trim_end_matches(['/', '\\']);
     if let Some(base) = dir.rsplit(['/', '\\']).next().filter(|s| !s.is_empty())
         && !base.eq_ignore_ascii_case(space_name.trim())
     {
@@ -768,5 +920,70 @@ mod tests {
         let proj = AppProjection::build(&doc, &snapshot, &[]);
         assert_eq!(proj.spaces[0].name, "Frontend");
         assert_eq!(proj.spaces[0].cwd, "/work/fornax_workspace");
+    }
+
+    #[test]
+    fn effective_cwd_and_parent_child_agent_tree_are_cycle_safe() {
+        let mut root = agent_terminal("t1", "working", "claude");
+        root.cwd = "/launch".into();
+        root.foreground = Some(crate::terminal::Foreground {
+            pid: 42,
+            name: "claude".into(),
+            argv: vec![],
+            cwd: "/live/subdir".into(),
+        });
+        root.first_message = Some(crate::terminal::FirstMessage {
+            sent: false,
+            reason: Some("trust dialog".into()),
+            ..Default::default()
+        });
+
+        let mut child = agent_terminal("t2", "done", "codex");
+        child.parent = Some("t1".into());
+        let mut grandchild = agent_terminal("t3", "idle", "reviewer");
+        grandchild.parent = Some("t2".into());
+
+        // Cycle between t4 and t5 must still emit both without infinite recursion.
+        let mut c1 = agent_terminal("t4", "idle", "a");
+        c1.parent = Some("t5".into());
+        let mut c2 = agent_terminal("t5", "idle", "b");
+        c2.parent = Some("t4".into());
+
+        let mut doc = WorkspaceDoc::new();
+        doc.push_space(Space::single("s1", "Work", "t1")).unwrap();
+        doc.active_space = Some("s1".into());
+
+        let snapshot = snapshot_from_terminals(vec![root, child, grandchild, c1, c2]).unwrap();
+        let proj = AppProjection::build(&doc, &snapshot, &[]);
+        assert_eq!(proj.spaces[0].cwd, "/live/subdir");
+        assert_eq!(proj.agents.len(), 5);
+        assert_eq!(
+            (
+                proj.agents[0].address.as_str(),
+                proj.agents[0].depth,
+                proj.agents[0].children_count
+            ),
+            ("t1", 0, 1)
+        );
+        assert_eq!(
+            proj.agents[0].first_message_error.as_deref(),
+            Some("trust dialog")
+        );
+        assert_eq!(
+            (
+                proj.agents[1].address.as_str(),
+                proj.agents[1].depth,
+                proj.agents[1].children_count
+            ),
+            ("t2", 1, 1)
+        );
+        assert_eq!(
+            (
+                proj.agents[2].address.as_str(),
+                proj.agents[2].depth,
+                proj.agents[2].children_count
+            ),
+            ("t3", 2, 0)
+        );
     }
 }

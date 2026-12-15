@@ -1,6 +1,6 @@
 //! Targeted menus share the same typed commands as pane and workspace controls.
 use crate::state::{ContextMenuKind, DialogKind, UiAction, UiCommandSink, UiTheme, emit};
-use gpui::{AnyElement, App, FocusHandle, ScrollHandle, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, FocusHandle, ScrollHandle, SharedString, Window, div, prelude::*, px};
 use herdr_design::{Icon, MENU_PADDING};
 use herdr_workspace::geometry::SplitDirection;
 
@@ -93,6 +93,50 @@ fn menu_items(menu: &ContextMenuKind) -> Vec<MenuItem> {
                 "Copy mode",
                 Icon::Copy,
                 vec![UiAction::EnterCopyMode(Some(id.clone()))],
+                false,
+            );
+            add(
+                "Send message / keys…",
+                Icon::Send,
+                vec![UiAction::OpenDialog(DialogKind::SendToTerminal {
+                    address: id.clone(),
+                    is_blocked: false,
+                    default_keys: false,
+                })],
+                false,
+            );
+            add(
+                "Watch output / stop…",
+                Icon::Bell,
+                vec![UiAction::OpenDialog(DialogKind::WatchTerminal {
+                    address: id.clone(),
+                })],
+                false,
+            );
+            add(
+                "Spawn child agent…",
+                Icon::Bot,
+                vec![UiAction::OpenDialog(DialogKind::SpawnAgent {
+                    parent: Some(id.clone()),
+                    template: None,
+                    machine: None,
+                    cwd: String::new(),
+                })],
+                false,
+            );
+            add(
+                "Toggle observer mode",
+                Icon::Monitor,
+                vec![UiAction::ToggleObservePane(id.clone())],
+                false,
+            );
+            add(
+                "View output…",
+                Icon::File,
+                vec![UiAction::ReadTerminalOutput {
+                    address: id.clone(),
+                    lines: 2000,
+                }],
                 false,
             );
             add(
@@ -348,7 +392,12 @@ pub fn render(
             cx.stop_propagation();
             dismiss_menu(&dismiss, previous_focus.as_ref(), window, cx);
         })
-        .child(panel)
+        .child(crate::motion::enter_slide_y(
+            panel,
+            SharedString::from(format!("context-menu-enter-{key}")),
+            crate::motion::POPOVER_ENTER,
+            -4.0,
+        ))
         .into_any_element()
 }
 
@@ -398,5 +447,35 @@ mod tests {
                 .iter()
                 .any(|i| i.label == "Restart terminal")
         );
+    }
+    #[test]
+    fn pane_menu_exposes_core_agent_and_observer_actions() {
+        let items = menu_items(&ContextMenuKind::Pane {
+            pane_id: "t7".into(),
+            is_zoomed: false,
+            is_live: true,
+            x: 0.,
+            y: 0.,
+        });
+        assert!(items.iter().any(|i| matches!(
+            i.actions.as_slice(),
+            [UiAction::OpenDialog(DialogKind::SendToTerminal { address, .. })] if address == "t7"
+        )));
+        assert!(items.iter().any(|i| matches!(
+            i.actions.as_slice(),
+            [UiAction::OpenDialog(DialogKind::WatchTerminal { address })] if address == "t7"
+        )));
+        assert!(items.iter().any(|i| matches!(
+            i.actions.as_slice(),
+            [UiAction::OpenDialog(DialogKind::SpawnAgent { parent: Some(parent), .. })] if parent == "t7"
+        )));
+        assert!(items.iter().any(|i| matches!(
+            i.actions.as_slice(),
+            [UiAction::ToggleObservePane(address)] if address == "t7"
+        )));
+        assert!(items.iter().any(|i| matches!(
+            i.actions.as_slice(),
+            [UiAction::ReadTerminalOutput { address, .. }] if address == "t7"
+        )));
     }
 }

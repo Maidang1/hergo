@@ -4,7 +4,10 @@ use std::{
     io::Write,
     path::PathBuf,
     process::{Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 #[cfg(unix)]
@@ -586,4 +589,106 @@ async fn inherited_git_environment_cannot_redirect_requests() {
         "{}",
         String::from_utf8_lossy(&result.stdout)
     );
+}
+
+#[tokio::test]
+async fn remote_backend_lists_logs_and_reads_without_local_filesystem() {
+    let head = "1111111111111111111111111111111111111111";
+    let parent = "0000000000000000000000000000000000000000";
+    let backend = GitBackend {
+        is_remote: true,
+        run_git: Arc::new(move |root, args| {
+            Box::pin(async move {
+                assert_eq!(root, "/srv/nonexistent-remote-repo");
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                match refs.as_slice() {
+                    ["rev-parse", "--show-toplevel"] => {
+                        Ok(b"/srv/nonexistent-remote-repo\n".to_vec())
+                    }
+                    ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"] => {
+                        Ok(format!("{head}\n").into_bytes())
+                    }
+                    ["rev-parse", "--verify", "--quiet", p] if p.ends_with("^1") => {
+                        Ok(format!("{parent}\n").into_bytes())
+                    }
+                    ["rev-parse", "--verify", "--quiet", p] if p.ends_with("^{commit}") => {
+                        Ok(format!("{head}\n").into_bytes())
+                    }
+                    [
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "-M",
+                        "--name-status",
+                        "-z",
+                        ..,
+                    ] => Ok(b"M\0src/lib.rs\0".to_vec()),
+                    [
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "-M",
+                        "--numstat",
+                        "-z",
+                        ..,
+                    ] => Ok(b"2\t1\tsrc/lib.rs\0".to_vec()),
+                    ["ls-files", "--others", "--exclude-standard", "-z", "--"] => {
+                        Ok(b"notes.txt\0".to_vec())
+                    }
+                    ["log", ..] => {
+                        Ok(format!("{head}\0remote commit\0alice\01700000000\0").into_bytes())
+                    }
+                    ["cat-file", "-t", obj] if obj.ends_with(":src/lib.rs") => {
+                        Ok(b"blob\n".to_vec())
+                    }
+                    ["cat-file", "-s", obj] if obj.ends_with(":src/lib.rs") => Ok(b"5\n".to_vec()),
+                    ["cat-file", "blob", obj] if obj.ends_with(":src/lib.rs") => {
+                        Ok(b"old;\n".to_vec())
+                    }
+                    other => panic!("unexpected git args: {other:?}"),
+                }
+            })
+        }),
+        read_working: Arc::new(|root, path| {
+            Box::pin(async move {
+                assert_eq!(root, "/srv/nonexistent-remote-repo");
+                match path.as_str() {
+                    "src/lib.rs" => Ok(WorkingFile::Text(b"new;\n".to_vec())),
+                    "notes.txt" => Ok(WorkingFile::Text(b"todo\n".to_vec())),
+                    _ => Err(Error::InvalidPath),
+                }
+            })
+        }),
+    };
+
+    let changes = list_with(&backend, "/srv/nonexistent-remote-repo")
+        .await
+        .unwrap();
+    assert_eq!(changes.files.len(), 2);
+    assert_eq!(changes.files[0].path, "notes.txt");
+    assert_eq!(changes.files[1].path, "src/lib.rs");
+
+    let commits = log_with(&backend, "/srv/nonexistent-remote-repo")
+        .await
+        .unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].subject, "remote commit");
+
+    let commit_changes = list_commit_with(&backend, "/srv/nonexistent-remote-repo", head)
+        .await
+        .unwrap();
+    assert_eq!(commit_changes.files.len(), 1);
+
+    let text = read_with(&backend, &changes.request(&changes.files[1]))
+        .await
+        .unwrap();
+    assert_eq!(text.old, "old;\n");
+    assert_eq!(text.new, "new;\n");
+
+    let mut bad_req = changes.request(&changes.files[1]);
+    bad_req.file.path = "../etc/passwd".into();
+    assert!(matches!(
+        read_with(&backend, &bad_req).await,
+        Err(Error::InvalidPath)
+    ));
 }

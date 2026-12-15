@@ -17,15 +17,17 @@ use alacritty_terminal::{
     vte::ansi::{Color as AnsiColor, NamedColor, Rgb},
 };
 use gpui::{
-    App, Bounds, ClipboardEntry, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable,
-    KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, ScrollDelta, ScrollEvent, ShapedLine, Subscription, Task, Window, div, prelude::*, px,
+    Animation, AnimationExt as _, App, Bounds, ClipboardEntry, ClipboardItem, Context,
+    EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyDownEvent, Keystroke, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent,
+    ShapedLine, SharedString, Subscription, Task, TimedTransformation, Transformation, Window, div,
+    ease_out_quint, prelude::*, px,
 };
-use herdr_core_client::{AttachStream, ClientError, CoreClient, Display};
+use herdr_core_client::{AttachStream, ClientError, CoreClient, Display, SizeControl};
 use herdr_prefs::Settings;
 use std::{
     collections::BTreeSet,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -78,6 +80,7 @@ pub struct TerminalView {
     pub(crate) cwd: PathBuf,
     pub(crate) home: Option<PathBuf>,
     dragging: bool,
+    observing: bool,
     scroll_remainder: f32,
     prefix: Option<Keystroke>,
     pub(crate) prefix_pending: bool,
@@ -160,6 +163,7 @@ impl TerminalView {
             cwd: PathBuf::new(),
             home: std::env::var_os("HOME").map(PathBuf::from),
             dragging: false,
+            observing: false,
             scroll_remainder: 0.,
             prefix: Keystroke::parse("ctrl-b").ok(),
             prefix_pending: false,
@@ -181,6 +185,27 @@ impl TerminalView {
     /// Installs the core connection used for actions such as `terminal.put` image paste.
     pub fn set_core_client(&mut self, client: Arc<CoreClient>) {
         self.core_client = Some(client);
+    }
+    pub fn is_closed(&self) -> bool {
+        self.session.closed
+    }
+    pub fn size_control(&self) -> SizeControl {
+        self.session.size_control
+    }
+    pub fn is_observing(&self) -> bool {
+        self.observing
+    }
+    pub fn set_observing(&mut self, observing: bool, cx: &mut Context<Self>) {
+        self.observing = observing;
+        if observing {
+            self.prefix_pending = false;
+        }
+        cx.notify();
+    }
+    pub fn write_raw(&mut self, bytes: &[u8]) {
+        if !self.observing {
+            self.send(bytes);
+        }
     }
     pub fn terminal(&self) -> &alacritty_terminal::Term<crate::session::EventProxy> {
         &self.session.term
@@ -372,6 +397,9 @@ impl TerminalView {
         }
     }
     pub(crate) fn send(&mut self, bytes: &[u8]) {
+        if self.observing {
+            return;
+        }
         self.session.write(bytes);
         self.session.term.scroll_display(Scroll::Bottom);
         self.session.term.selection = None;
@@ -383,6 +411,14 @@ impl TerminalView {
                 .replace(None, &text.replace(['\r', '\n'], " "), false, None);
             self.local_input_changed();
         } else if self.copy_mode.is_none() {
+            if self.observing {
+                self.show_notice(
+                    "Read-only observer mode — switch to interactive to paste.".into(),
+                    NoticeKind::Error,
+                    cx,
+                );
+                return;
+            }
             self.send(&encode_paste(
                 text,
                 self.session.term.mode().contains(TermMode::BRACKETED_PASTE),
@@ -395,6 +431,14 @@ impl TerminalView {
             if let Some(text) = item.text() {
                 self.paste_text(&text, cx);
             }
+            return;
+        }
+        if self.observing {
+            self.show_notice(
+                "Read-only observer mode — switch to interactive to paste.".into(),
+                NoticeKind::Error,
+                cx,
+            );
             return;
         }
         if let Some(text) = item.text()
@@ -410,6 +454,81 @@ impl TerminalView {
             return;
         };
         self.paste_image(image.bytes, image.format.extension(), cx);
+    }
+    fn handle_external_drop(
+        &mut self,
+        paths: &ExternalPaths,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.observing {
+            self.show_notice(
+                "Read-only observer mode — switch to interactive to drop files.".into(),
+                NoticeKind::Error,
+                cx,
+            );
+            return;
+        }
+        let paths = paths.paths().to_vec();
+        if paths.is_empty() {
+            return;
+        }
+        let Some(client) = self.core_client.clone() else {
+            self.show_notice(
+                "File drop upload is unavailable in this view.".into(),
+                NoticeKind::Error,
+                cx,
+            );
+            return;
+        };
+        let Some(terminal) = self.session.terminal().map(str::to_owned) else {
+            self.show_notice(
+                "File drop upload is unavailable until the terminal is attached.".into(),
+                NoticeKind::Error,
+                cx,
+            );
+            return;
+        };
+        self.show_notice("Uploading file(s)…".into(), NoticeKind::Busy, cx);
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |weak, cx| {
+            let loaded = bg
+                .spawn(async move {
+                    let mut items = Vec::with_capacity(paths.len());
+                    for path in paths {
+                        items.push(validate_and_read_drop_file(&path)?);
+                    }
+                    Ok::<_, String>(items)
+                })
+                .await;
+            let files = match loaded {
+                Ok(files) => files,
+                Err(msg) => {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.show_notice(msg, NoticeKind::Error, cx);
+                    });
+                    return;
+                }
+            };
+            let mut quoted_paths = Vec::with_capacity(files.len());
+            for (name, bytes) in files {
+                match client.terminal_put(&terminal, &name, &bytes).await {
+                    Ok(put) => quoted_paths.push(quote_path(&put.path)),
+                    Err(err) => {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.show_notice(paste_error(&err), NoticeKind::Error, cx);
+                        });
+                        return;
+                    }
+                }
+            }
+            let joined = quoted_paths.join(" ");
+            let _ = weak.update(cx, |view, cx| {
+                view.notice = None;
+                view.paste_text(&joined, cx);
+            });
+        })
+        .detach();
     }
     fn paste_image(&mut self, bytes: Vec<u8>, extension: &'static str, cx: &mut Context<Self>) {
         let Some(client) = self.core_client.clone() else {
@@ -599,6 +718,16 @@ impl TerminalView {
             }
             if outcome.exit {
                 self.copy_mode = None;
+            }
+        } else if self.observing {
+            if !m.platform && !m.control {
+                self.show_notice(
+                    "Read-only observer mode — switch to interactive to type.".into(),
+                    NoticeKind::Error,
+                    cx,
+                );
+            } else {
+                handled = false;
             }
         } else if self.prefix_pending {
             self.prefix_pending = false;
@@ -829,7 +958,8 @@ impl TerminalView {
         }
         if let Some(mode) = &mut self.copy_mode {
             mode.row = (mode.row as i32 - rows).clamp(0, mode.lines.len() as i32 - 1) as usize;
-        } else if self.session.term.mode().intersects(TermMode::MOUSE_MODE)
+        } else if !self.observing
+            && self.session.term.mode().intersects(TermMode::MOUSE_MODE)
             && !event.modifiers.shift
             && !self.find.open
             && !self.dragging
@@ -846,11 +976,12 @@ impl TerminalView {
             );
             self.session
                 .write(&bytes.repeat(rows.unsigned_abs() as usize));
-        } else if self
-            .session
-            .term
-            .mode()
-            .contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
+        } else if !self.observing
+            && self
+                .session
+                .term
+                .mode()
+                .contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
             && !event.modifiers.shift
             && !self.find.open
         {
@@ -891,6 +1022,7 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::scroll))
+            .on_drop(cx.listener(Self::handle_external_drop))
             .child(TerminalElement::new(cx.entity()))
             .when(self.find.open, |root| root.child(self.find_bar(cx)))
             .when_some(self.notice.clone(), |root, notice| {
@@ -905,6 +1037,42 @@ impl TerminalView {
             NoticeKind::Error => theme.danger,
             NoticeKind::Busy => theme.text,
         };
+        let enter_id = SharedString::from(format!("terminal-notice-{}", notice.text));
+        let mut pill = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .bg(theme.surface.to_hsla())
+            .text_color(color.to_hsla())
+            .text_size(px(12.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if notice.kind == NoticeKind::Busy {
+            pill = pill.child(
+                herdr_design::Icon::Loader
+                    .svg(color.to_hsla())
+                    .size(px(13.))
+                    .flex_shrink_0()
+                    .with_timed_transformation(TimedTransformation::rotation(
+                        Duration::from_secs(1),
+                        Transformation::default(),
+                    )),
+            );
+        }
+        let pill = pill.child(notice.text).with_animation(
+            enter_id,
+            Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+            |el, delta| {
+                if delta < 0.999 {
+                    el.opacity(delta.clamp(0.0, 1.0))
+                        .mb(px(-6.0 * (1.0 - delta)))
+                } else {
+                    el
+                }
+            },
+        );
         div()
             .absolute()
             .bottom(px(8.))
@@ -912,17 +1080,7 @@ impl TerminalView {
             .right(px(8.))
             .flex()
             .justify_center()
-            .child(
-                div()
-                    .px(px(10.))
-                    .py(px(5.))
-                    .rounded(px(6.))
-                    .bg(theme.surface.to_hsla())
-                    .text_color(color.to_hsla())
-                    .text_size(px(12.))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(notice.text),
-            )
+            .child(pill)
     }
     fn find_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = &self.colors.theme;
@@ -964,7 +1122,53 @@ impl TerminalView {
                     .child("×")
                     .on_click(cx.listener(|v, _, _, cx| v.close_find(cx))),
             )
+            .with_animation(
+                "terminal-find-bar-enter",
+                Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+                |el, delta| {
+                    if delta < 0.999 {
+                        el.opacity(delta.clamp(0.0, 1.0))
+                            .mt(px(-6.0 * (1.0 - delta)))
+                    } else {
+                        el
+                    }
+                },
+            )
     }
+}
+
+const MAX_PUT_BYTES: usize = 8 * 1024 * 1024;
+
+fn validate_and_read_drop_file(path: &Path) -> Result<(String, Vec<u8>), String> {
+    let meta =
+        std::fs::metadata(path).map_err(|err| format!("Cannot read {}: {err}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "Only regular files can be dropped ({}).",
+            path.display()
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(format!("Cannot upload empty file ({}).", path.display()));
+    }
+    if meta.len() > MAX_PUT_BYTES as u64 {
+        return Err(format!(
+            "File exceeds 8 MB limit for terminal.put ({}).",
+            path.display()
+        ));
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| format!("Invalid file name: {}", path.display()))?
+        .to_owned();
+    let bytes =
+        std::fs::read(path).map_err(|err| format!("Failed reading {}: {err}", path.display()))?;
+    if bytes.is_empty() || bytes.len() > MAX_PUT_BYTES {
+        return Err(format!("File size out of bounds: {}", path.display()));
+    }
+    Ok((name, bytes))
 }
 
 fn quote_path(path: &str) -> String {
@@ -1035,5 +1239,24 @@ mod paste_tests {
             data: None,
         });
         assert!(paste_error(&err).contains("newer Herdr"));
+    }
+
+    #[test]
+    fn drop_file_validation_enforces_regular_nonempty_and_8mb_limit() {
+        let dir = std::env::temp_dir().join(format!("herdr-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(validate_and_read_drop_file(&dir).is_err());
+
+        let empty = dir.join("empty.txt");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(validate_and_read_drop_file(&empty).is_err());
+
+        let valid = dir.join("hello.txt");
+        std::fs::write(&valid, b"world").unwrap();
+        let (name, bytes) = validate_and_read_drop_file(&valid).unwrap();
+        assert_eq!(name, "hello.txt");
+        assert_eq!(bytes, b"world");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

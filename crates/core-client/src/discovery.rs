@@ -246,6 +246,34 @@ pub async fn start_core_server(target: &CoreTarget) -> Result<(), DiscoveryError
     Ok(())
 }
 
+/// Runs `<hc> update --json` to update (or restart an outdated running) `herdr-core`.
+pub async fn run_hc_update(hc_bin: Option<&Path>) -> Result<serde_json::Value, DiscoveryError> {
+    let bin = resolve_hc_binary(hc_bin)?;
+    let out = Command::new(&bin)
+        .args(["update", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(DiscoveryError::StartFailed(format!(
+            "update failed (exit {:?}): {}{}",
+            out.status.code(),
+            stderr.trim(),
+            if stdout.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", stdout.trim())
+            }
+        )));
+    }
+    Ok(serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|_| serde_json::json!({ "output": stdout.trim() })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

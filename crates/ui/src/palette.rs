@@ -385,7 +385,12 @@ pub fn render(
             cx.stop_propagation();
             close(&outside_sink, outside_focus.as_ref(), window, cx);
         })
-        .child(panel)
+        .child(crate::motion::enter_slide_y(
+            panel,
+            "command-palette-enter",
+            crate::motion::OVERLAY_ENTER,
+            -8.0,
+        ))
         .into_any_element()
 }
 

@@ -19,6 +19,21 @@ pub(crate) fn icon_button(
     theme: &UiTheme,
     sink: &UiCommandSink,
 ) -> Stateful<Div> {
+    spinning_icon_button(id, icon, label, selected, false, action, theme, sink)
+}
+
+/// Shared compact control whose icon optionally spins continuously.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spinning_icon_button(
+    id: impl Into<ElementId>,
+    icon: Icon,
+    label: impl Into<String>,
+    selected: bool,
+    spinning: bool,
+    action: UiAction,
+    theme: &UiTheme,
+    sink: &UiCommandSink,
+) -> Stateful<Div> {
     let p = theme.palette;
     let label = label.into();
     let sink = sink.clone();
@@ -48,7 +63,10 @@ pub(crate) fn icon_button(
         .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
         .child(
             icon.svg(if selected { p.text } else { p.secondary })
-                .size(px(14.)),
+                .size(px(14.))
+                .when(spinning, |svg| {
+                    svg.with_timed_transformation(crate::motion::spin())
+                }),
         )
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| {
@@ -63,16 +81,23 @@ pub fn connection_banner(
     sink: &UiCommandSink,
 ) -> Option<AnyElement> {
     let p = theme.palette;
-    let (message, retry) = match connection {
+    let (message, retry, connecting) = match connection {
         ConnectionState::Connected { .. } => return None,
-        ConnectionState::Connecting => ("Connecting to core…".to_owned(), false),
-        ConnectionState::Reconnecting { reason } => (format!("Reconnecting · {reason}"), true),
-        ConnectionState::Offline { reason } => (format!("Offline · {reason}"), true),
+        ConnectionState::Connecting => ("Connecting to core…".to_owned(), false, true),
+        ConnectionState::Reconnecting { reason } => {
+            (format!("Reconnecting · {reason}"), true, true)
+        }
+        ConnectionState::Offline { reason } => (format!("Offline · {reason}"), true, false),
     };
     let color = if matches!(connection, ConnectionState::Offline { .. }) {
         p.danger
     } else {
         p.warning
+    };
+    let leading = if connecting {
+        crate::motion::spinner(color, px(14.)).into_any_element()
+    } else {
+        Icon::Plug.svg(color).size(px(14.)).into_any_element()
     };
     Some(
         div()
@@ -86,14 +111,15 @@ pub fn connection_banner(
             .bg(gpui::Hsla::from(color.alpha(0.12)))
             .text_color(color)
             .text_size(px(12.))
-            .child(Icon::Plug.svg(color).size(px(14.)))
+            .child(leading)
             .child(div().flex_1().min_w_0().child(message))
             .when(retry, |d| {
-                d.child(icon_button(
+                d.child(spinning_icon_button(
                     "chrome-reconnect",
                     Icon::RefreshCw,
                     "Reconnect to core",
                     false,
+                    connecting,
                     UiAction::ReconnectCore,
                     theme,
                     sink,

@@ -3,7 +3,7 @@
 use crate::{
     chrome::icon_button,
     sidebar::ResizePreview,
-    state::{PaneGridProps, PaneViewCard, UiAction, UiCommandSink, emit},
+    state::{DialogKind, PaneGridProps, PaneViewCard, UiAction, UiCommandSink, UiTheme, emit},
 };
 use gpui::{
     AnyElement, App, Bounds, CursorStyle, Focusable, FontWeight, MouseButton, Pixels, Point,
@@ -73,6 +73,156 @@ struct SplitDrag {
     span: Rc<Cell<f64>>,
 }
 
+fn pill_action(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<String>,
+    tint: gpui::Rgba,
+    action: UiAction,
+    theme: &UiTheme,
+    sink: &UiCommandSink,
+) -> AnyElement {
+    let p = theme.palette;
+    let sink = sink.clone();
+    div()
+        .id(id)
+        .px(px(7.))
+        .py(px(2.))
+        .rounded_full()
+        .bg(gpui::Hsla::from(p.elevated))
+        .border_1()
+        .border_color(tint.alpha(0.35))
+        .text_size(px(10.5))
+        .text_color(tint)
+        .cursor_pointer()
+        .hover(move |d| d.bg(gpui::Hsla::from(p.hover)))
+        .child(label.into())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            emit(&sink, action.clone(), window, cx);
+        })
+        .into_any_element()
+}
+
+fn pane_status_pills(
+    card: &PaneViewCard,
+    theme: &UiTheme,
+    sink: &UiCommandSink,
+) -> Vec<AnyElement> {
+    let p = theme.palette;
+    let mut pills = Vec::new();
+    if card.observing {
+        pills.push(pill_action(
+            format!("pane-{}-observing", card.pane_id),
+            "Observing",
+            p.warning.into(),
+            UiAction::ToggleObservePane(card.pane_id.clone()),
+            theme,
+            sink,
+        ));
+    } else if !card.leads_size && card.is_live {
+        pills.push(pill_action(
+            format!("pane-{}-following", card.pane_id),
+            format!("Following {}×{}", card.grid_cols, card.grid_rows),
+            p.secondary.into(),
+            UiAction::ClaimSizeControl(card.pane_id.clone()),
+            theme,
+            sink,
+        ));
+    }
+    if let Some(pct) = card.progress {
+        let clamped = pct.min(100);
+        pills.push(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .px(px(7.))
+                .py(px(2.))
+                .rounded_full()
+                .bg(gpui::Hsla::from(p.elevated))
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .w(px(28.))
+                        .h(px(3.))
+                        .rounded_full()
+                        .bg(gpui::Hsla::from(p.border))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(f32::from(clamped) / 100.0))
+                                .rounded_full()
+                                .bg(gpui::Hsla::from(p.accent)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(p.secondary)
+                        .child(format!("{clamped}%")),
+                )
+                .into_any_element(),
+        );
+    }
+    pills
+}
+
+fn first_message_banner(
+    card: &PaneViewCard,
+    err: &str,
+    theme: &UiTheme,
+    sink: &UiCommandSink,
+) -> AnyElement {
+    let p = theme.palette;
+    div()
+        .id(format!("pane-{}-first-msg-warn", card.pane_id))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .w_full()
+        .px(px(10.))
+        .py(px(6.))
+        .bg(gpui::Hsla::from(p.warning.alpha(0.12)))
+        .border_b_1()
+        .border_color(p.warning.alpha(0.35))
+        .child(Icon::TriangleAlert.svg(p.warning).size(px(14.)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(11.5))
+                .text_color(p.text)
+                .child(format!("Initial prompt not delivered: {err}")),
+        )
+        .child(pill_action(
+            format!("pane-{}-send-keys", card.pane_id),
+            "Send keys…",
+            p.text.into(),
+            UiAction::OpenDialog(DialogKind::SendToTerminal {
+                address: card.pane_id.clone(),
+                is_blocked: matches!(
+                    card.program_state,
+                    Some(herdr_workspace::status::ProgramState::Blocked)
+                ),
+                default_keys: true,
+            }),
+            theme,
+            sink,
+        ))
+        .child(pill_action(
+            format!("pane-{}-copy-first-err", card.pane_id),
+            "Copy error",
+            p.secondary.into(),
+            UiAction::CopyText(err.to_owned()),
+            theme,
+            sink,
+        ))
+        .into_any_element()
+}
+
 fn pane_body(
     card: &PaneViewCard,
     single_pane: bool,
@@ -99,6 +249,117 @@ fn pane_body(
         });
     if let Some(terminal) = &card.terminal {
         body = body.child(terminal.clone());
+    } else if let Some(reason) = &card.recovering_reason {
+        body = body.child(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .text_size(px(12.))
+                .text_color(p.secondary)
+                .child(crate::motion::spinner(p.secondary, px(18.)))
+                .child("Recovering kept terminal…")
+                .child(
+                    div()
+                        .max_w(px(420.))
+                        .text_size(px(11.))
+                        .text_color(p.tertiary)
+                        .child(reason.clone()),
+                ),
+        );
+    } else if !card.is_live {
+        let output = card.finished_output.clone().unwrap_or_default();
+        let has_output = !output.trim().is_empty();
+        let summary = card
+            .exit_summary
+            .clone()
+            .unwrap_or_else(|| "Terminal has exited".to_owned());
+        body = body.child(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .p(px(12.))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text)
+                        .child(summary),
+                )
+                .when(has_output, |d| {
+                    d.child(
+                        div()
+                            .id(format!("pane-{}-exit-tail", card.pane_id))
+                            .w_full()
+                            .max_w(px(720.))
+                            .max_h(px(260.))
+                            .overflow_y_scroll()
+                            .p(px(10.))
+                            .rounded(px(6.))
+                            .bg(gpui::Hsla::from(p.shell))
+                            .border_1()
+                            .border_color(p.border)
+                            .font_family("monospace")
+                            .text_size(px(11.5))
+                            .text_color(p.secondary)
+                            .child(output.clone()),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.))
+                        .when(has_output, |d| {
+                            d.child(pill_action(
+                                format!("pane-{}-copy-out", card.pane_id),
+                                "Copy output",
+                                p.text.into(),
+                                UiAction::CopyText(output.clone()),
+                                &props.theme,
+                                sink,
+                            ))
+                        })
+                        .child(pill_action(
+                            format!("pane-{}-read-full", card.pane_id),
+                            "View full",
+                            p.secondary.into(),
+                            UiAction::ReadTerminalOutput {
+                                address: card.pane_id.clone(),
+                                lines: 5000,
+                            },
+                            &props.theme,
+                            sink,
+                        ))
+                        .child(icon_button(
+                            format!("pane-{}-restart", card.pane_id),
+                            Icon::RotateCw,
+                            "Restart terminal",
+                            false,
+                            UiAction::RestartPane(card.pane_id.clone()),
+                            &props.theme,
+                            sink,
+                        ))
+                        .child(icon_button(
+                            format!("pane-{}-remove", card.pane_id),
+                            Icon::Trash2,
+                            "Remove terminal",
+                            false,
+                            UiAction::RemoveTerminal(card.pane_id.clone()),
+                            &props.theme,
+                            sink,
+                        )),
+                ),
+        );
     } else {
         body = body.child(
             div()
@@ -110,22 +371,8 @@ fn pane_body(
                 .gap(px(8.))
                 .text_size(px(12.))
                 .text_color(p.secondary)
-                .child(if card.is_live {
-                    "Attaching terminal…"
-                } else {
-                    "Terminal has exited"
-                })
-                .when(!card.is_live, |d| {
-                    d.child(icon_button(
-                        format!("pane-{}-restart", card.pane_id),
-                        Icon::RotateCw,
-                        "Restart terminal",
-                        false,
-                        UiAction::RestartPane(card.pane_id.clone()),
-                        &props.theme,
-                        sink,
-                    ))
-                }),
+                .child(crate::motion::spinner(p.secondary, px(18.)))
+                .child("Attaching terminal…"),
         );
     }
     body.into_any_element()
@@ -140,16 +387,33 @@ fn pane_card(
     _cx: &App,
 ) -> AnyElement {
     let _ = cwd_basename(&card.cwd);
+    let pills = pane_status_pills(card, &props.theme, sink);
     if single_pane {
-        return div()
+        let mut root = div()
             .id(format!("pane-single-{}", card.pane_id))
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .min_w_0()
-            .min_h_0()
-            .child(pane_body(card, true, props, sink))
-            .into_any_element();
+            .min_h_0();
+        if let Some(err) = card.first_message_error.as_deref() {
+            root = root.child(first_message_banner(card, err, &props.theme, sink));
+        }
+        root = root.child(pane_body(card, true, props, sink));
+        if !pills.is_empty() {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(pills),
+            );
+        }
+        return root.into_any_element();
     }
 
     let p = props.theme.palette;
@@ -196,12 +460,11 @@ fn pane_card(
                 .text_size(px(12.))
                 .when(card.is_focused, |d| d.font_weight(FontWeight::MEDIUM))
                 .text_color(caption_color)
-                .child(
-                    agent_mark(card.agent_name.as_deref().unwrap_or("")).into_element(
-                        props.theme.is_dark,
-                        px(14.),
-                        caption_color,
-                    ),
+                .when_some(
+                    agent_mark(card.agent_name.as_deref().unwrap_or("")),
+                    |d, mark| {
+                        d.child(mark.into_element(props.theme.is_dark, px(14.), caption_color))
+                    },
                 )
                 .when(!caption.is_empty(), |d| {
                     d.child(div().truncate().child(caption))
@@ -239,6 +502,10 @@ fn pane_card(
                 cx,
             );
         });
+
+    for pill in pills {
+        header = header.child(pill);
+    }
 
     let controls = [
         (
@@ -302,6 +569,9 @@ fn pane_card(
         .bg(gpui::Hsla::from(p.content))
         .text_color(p.text)
         .child(header)
+        .when_some(card.first_message_error.as_deref(), |d, err| {
+            d.child(first_message_banner(card, err, &props.theme, sink))
+        })
         .child(pane_body(card, false, props, sink));
 
     if !card.is_focused {
@@ -504,7 +774,14 @@ pub fn render(
                 .gap(px(12.))
                 .text_size(px(13.))
                 .text_color(p.secondary)
-                .child(Icon::Terminal.svg(p.tertiary).size(px(28.)))
+                .child(if props.connecting {
+                    crate::motion::spinner(p.secondary, px(24.)).into_any_element()
+                } else {
+                    Icon::Terminal
+                        .svg(p.tertiary)
+                        .size(px(28.))
+                        .into_any_element()
+                })
                 .child(props.empty_message.clone().unwrap_or_else(|| {
                     if props.space_id.is_some() {
                         "No terminals in this workspace".into()

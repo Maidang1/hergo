@@ -3,7 +3,7 @@ use crate::{
     chrome::icon_button,
     state::{ToastItem, UiAction, UiCommandSink, UiTheme, emit},
 };
-use gpui::{AnyElement, App, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, SharedString, Window, div, prelude::*, px};
 use herdr_design::Icon;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +50,7 @@ pub fn render(
     let open_sink = sink.clone();
     let viewport = window.viewport_size();
     let width = (f32::from(viewport.width) - 32.).clamp(0., 340.);
-    div()
+    let card = div()
         .id("toast-card")
         .occlude()
         .absolute()
@@ -123,8 +123,18 @@ pub fn render(
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
             emit(&open_sink, UiAction::OpenToastTarget, window, cx);
-        })
-        .into_any_element()
+        });
+    let enter_id = SharedString::from(format!(
+        "toast-enter-{}-{}-{}",
+        toast.pane_id, toast.title, toast.position
+    ));
+    if corner.top() {
+        crate::motion::enter_slide_y(card, enter_id, crate::motion::TOAST_ENTER, -10.0)
+            .into_any_element()
+    } else {
+        crate::motion::enter_slide_bottom(card, enter_id, crate::motion::TOAST_ENTER, -10.0)
+            .into_any_element()
+    }
 }
 
 #[cfg(test)]

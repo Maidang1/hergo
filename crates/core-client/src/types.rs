@@ -54,6 +54,47 @@ pub struct HolderInfo {
     pub terminals: usize,
 }
 
+fn deserialize_string_or_int<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = String;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a string or integer")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.to_owned())
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+    }
+    deserializer.deserialize_any(Visitor)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LoginSession {
+    #[serde(deserialize_with = "deserialize_string_or_int")]
+    pub id: String,
+    #[serde(deserialize_with = "deserialize_string_or_int")]
+    pub user: String,
+    #[serde(default)]
+    pub gui: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HelloResult {
     pub generation: u64,
@@ -68,6 +109,8 @@ pub struct HelloResult {
     pub keeps_running_after_logout: Option<bool>,
     #[serde(default)]
     pub logout_linger_user: Option<String>,
+    #[serde(default)]
+    pub login_session: Option<LoginSession>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -118,7 +161,11 @@ pub struct Foreground {
 pub struct FirstMessage {
     pub sent: bool,
     #[serde(default)]
+    pub started: Option<bool>,
+    #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default)]
+    pub turn: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -320,7 +367,7 @@ pub struct WaitResult {
     #[serde(default)]
     pub from: Option<String>,
     #[serde(default)]
-    pub status: Option<ProgramStatus>,
+    pub status: Option<String>,
     #[serde(default)]
     pub children: Vec<Value>,
 }
@@ -432,6 +479,12 @@ pub struct MachineListResult {
     pub machines: Vec<MachineView>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkShadowedMember {
+    pub machine: String,
+    pub member: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct NetworkStatusResult {
     pub joined: bool,
@@ -448,6 +501,14 @@ pub struct NetworkStatusResult {
     #[serde(default)]
     pub mode: Option<String>,
     #[serde(default)]
+    pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub equivocated: bool,
+    #[serde(default)]
+    pub rev: Option<u64>,
+    #[serde(default)]
+    pub ticket_exp: Option<u64>,
+    #[serde(default)]
     pub relay_state: Option<String>,
     #[serde(default)]
     pub sync_state: Option<String>,
@@ -459,6 +520,8 @@ pub struct NetworkStatusResult {
     pub relays: Vec<Value>,
     #[serde(default)]
     pub blocked: Vec<NetworkBlockedMember>,
+    #[serde(default)]
+    pub shadowed: Vec<NetworkShadowedMember>,
 }
 
 /// One device in the Iroh network as `network.status` reports it.
@@ -591,16 +654,82 @@ pub struct NetworkInviteResult {
     pub qr_svg: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkInviteCreateOptions {
+    pub admin: bool,
+    pub hidden: bool,
+    pub inbound: Option<String>,
+    pub outbound: Option<String>,
+    pub ttl: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingInviteSummary {
+    pub id: String,
+    #[serde(default)]
+    pub admin: bool,
+    #[serde(default)]
+    pub inbound: String,
+    #[serde(default)]
+    pub outbound: String,
+    #[serde(default)]
+    pub expires_at_policy: Option<u64>,
+    #[serde(default, alias = "expires_at")]
+    pub invite_expires_at: Option<u64>,
+    #[serde(default)]
+    pub joined: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NetworkInviteListResult {
     #[serde(default)]
-    pub invites: Vec<Value>,
+    pub invites: Vec<PendingInviteSummary>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExecParams {
+    pub on: Option<String>,
+    pub argv: Vec<String>,
+    pub line: Option<String>,
+    pub cwd: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub input: Option<Vec<u8>>,
+    pub timeout: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SendParams {
+    pub terminal: String,
+    pub text: String,
+    pub wait: bool,
+    pub force: bool,
+    pub if_status: Option<String>,
+    pub timeout: Option<f64>,
+    pub caller: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeysResult {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub turn: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InterruptResult {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub outcome: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ExecResult {
+    #[serde(default, alias = "exit_code")]
+    pub code: Option<i32>,
     #[serde(default)]
-    pub exit_code: Option<i32>,
+    pub ms: u64,
     #[serde(default)]
     pub signal: Option<i32>,
     #[serde(default)]
@@ -609,6 +738,20 @@ pub struct ExecResult {
     pub stderr: String,
     #[serde(default)]
     pub timed_out: bool,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+impl ExecResult {
+    pub fn stdout_bytes(&self) -> Result<Vec<u8>, base64::DecodeError> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(self.stdout.trim())
+    }
+
+    pub fn stderr_bytes(&self) -> Result<Vec<u8>, base64::DecodeError> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(self.stderr.trim())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -724,5 +867,73 @@ mod tests {
         .unwrap();
         assert_eq!(status.members[0].name, "laptop");
         assert_eq!(status.blocked[0].name.as_deref(), Some("old-phone"));
+
+        let invites: NetworkInviteListResult = serde_json::from_value(serde_json::json!({
+            "invites": [{
+                "id": "inv-1",
+                "admin": true,
+                "inbound": "everyone",
+                "outbound": "everyone",
+                "expires_at_policy": 1700000100,
+                "invite_expires_at": 1700000600,
+                "joined": null
+            }]
+        }))
+        .unwrap();
+        assert_eq!(invites.invites.len(), 1);
+        assert!(invites.invites[0].admin);
+        assert_eq!(invites.invites[0].invite_expires_at, Some(1700000600));
+
+        let rich_status: NetworkStatusResult = serde_json::from_value(serde_json::json!({
+            "joined": true,
+            "fingerprint": "abcd-1234",
+            "equivocated": true,
+            "rev": 9,
+            "ticket_exp": 1700005000,
+            "shadowed": [{"machine": "dev-ssh", "member": "dev-net"}]
+        }))
+        .unwrap();
+        assert!(rich_status.equivocated);
+        assert_eq!(rich_status.shadowed.len(), 1);
+        assert_eq!(rich_status.rev, Some(9));
+
+        let mac_session: LoginSession = serde_json::from_value(serde_json::json!({
+            "id": 100027,
+            "user": 501,
+            "gui": null
+        }))
+        .unwrap();
+        assert_eq!(mac_session.id, "100027");
+        assert_eq!(mac_session.user, "501");
+        assert_eq!(mac_session.gui, None);
+
+        let str_session: LoginSession = serde_json::from_value(serde_json::json!({
+            "id": "session-3",
+            "user": "alice",
+            "gui": true
+        }))
+        .unwrap();
+        assert_eq!(str_session.id, "session-3");
+        assert_eq!(str_session.user, "alice");
+        assert_eq!(str_session.gui, Some(true));
+
+        let keys: KeysResult = serde_json::from_value(serde_json::json!({
+            "status": "working",
+            "turn": 4
+        }))
+        .unwrap();
+        assert_eq!(keys.status.as_deref(), Some("working"));
+        assert_eq!(keys.turn, 4);
+
+        let waited: WaitResult = serde_json::from_value(serde_json::json!({
+            "terminal": "t1",
+            "ended": true,
+            "reason": "exit",
+            "turn": 2,
+            "status": "done",
+            "children": []
+        }))
+        .unwrap();
+        assert_eq!(waited.status.as_deref(), Some("done"));
     }
 }

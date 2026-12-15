@@ -1,8 +1,8 @@
 use crate::{
     Entry, Info, Publication, PublishedSnapshot, Source, WorkspaceSource, build_source,
-    command::{CommandRunner, default_runner},
+    command::{CommandRunner, MachineCommandRunner, default_runner, local_machine_runner},
     fingerprint,
-    git::collect_git,
+    git::collect_git_on,
     process::{PortCollector, ProcessInfo},
 };
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -36,6 +36,9 @@ impl Collector {
         Self::with_runner(default_runner(), process_info)
     }
     pub fn with_runner(run: CommandRunner, process_info: ProcessInfo) -> Self {
+        Self::with_machine_runner(local_machine_runner(run), process_info)
+    }
+    pub fn with_machine_runner(run: MachineCommandRunner, process_info: ProcessInfo) -> Self {
         let (desired, receiver) = watch::channel(Desired::default());
         let (sender, published) = watch::channel(None);
         let worker = tokio::spawn(work(receiver, sender, run, process_info));
@@ -126,7 +129,7 @@ impl Cache {
 async fn work(
     mut desired: watch::Receiver<Desired>,
     published: watch::Sender<Option<Arc<Publication>>>,
-    run: CommandRunner,
+    run: MachineCommandRunner,
     process_info: ProcessInfo,
 ) {
     let mut tick = interval_at(Instant::now() + REFRESH_INTERVAL, REFRESH_INTERVAL);
@@ -156,7 +159,7 @@ async fn work(
                 pending = true;
                 continue;
             }
-            publication = collect(&job.source, &run, &process_info, &mut cache, COLLECTION_TIMEOUT) => publication,
+            publication = collect_with_machine(&job.source, &run, &process_info, &mut cache, COLLECTION_TIMEOUT) => publication,
         };
         // Hold the source read lock across publishing so an update cannot race
         // the generation check and admit a result from an obsolete source.
@@ -182,7 +185,15 @@ pub async fn collect_once(
     run: &CommandRunner,
     process_info: &ProcessInfo,
 ) -> Publication {
-    collect(
+    collect_once_on(source, &local_machine_runner(run.clone()), process_info).await
+}
+
+pub async fn collect_once_on(
+    source: &Source,
+    run: &MachineCommandRunner,
+    process_info: &ProcessInfo,
+) -> Publication {
+    collect_with_machine(
         source,
         run,
         process_info,
@@ -191,9 +202,27 @@ pub async fn collect_once(
     )
     .await
 }
+#[cfg(test)]
 async fn collect(
     source: &Source,
     run: &CommandRunner,
+    process_info: &ProcessInfo,
+    cache: &mut Cache,
+    budget: Duration,
+) -> Publication {
+    collect_with_machine(
+        source,
+        &local_machine_runner(run.clone()),
+        process_info,
+        cache,
+        budget,
+    )
+    .await
+}
+
+async fn collect_with_machine(
+    source: &Source,
+    run: &MachineCommandRunner,
     process_info: &ProcessInfo,
     cache: &mut Cache,
     budget: Duration,
@@ -211,8 +240,15 @@ async fn collect(
                 let Some(workspace) = workspaces.next() else {
                     break;
                 };
-                let (id, path, run) = (workspace.id.clone(), workspace.path.clone(), run.clone());
-                jobs.spawn(async move { (id, collect_git(&path, &run).await) });
+                let (id, machine, path, run) = (
+                    workspace.id.clone(),
+                    workspace.machine.clone(),
+                    workspace.path.clone(),
+                    run.clone(),
+                );
+                jobs.spawn(
+                    async move { (id, collect_git_on(machine.as_deref(), &path, &run).await) },
+                );
             }
             match jobs.join_next().await {
                 Some(Ok((id, info))) => {
@@ -229,7 +265,10 @@ async fn collect(
             .iter()
             .map(|(id, entry)| (id.clone(), entry.info.repo_root.clone()))
             .collect();
-        let (ports, known) = cache.ports.collect(source, &roots, run, process_info).await;
+        let (ports, known) = cache
+            .ports
+            .collect_on(source, &roots, run, process_info)
+            .await;
         for (id, entry) in &mut publication.entries {
             entry.info.ports = ports.get(id).cloned().unwrap_or_default();
             entry.info.ports_known = known.get(id).copied().unwrap_or(false);

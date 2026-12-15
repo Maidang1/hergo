@@ -68,6 +68,7 @@ brands! {
     Hermes => "hermes",
     Letta => "letta",
     MastraCode => "mastracode",
+    Trae => "trae",
 }
 
 /// A logo, as it ships and as a dark window draws it.
@@ -82,16 +83,21 @@ static LOGOS: [OnceLock<Logo>; Brand::COUNT] = [const { OnceLock::new() }; Brand
 
 impl Brand {
     /// The agent named `name`, by any of the names it goes by. Names pay no
-    /// attention to case.
+    /// attention to case, path prefixes, leading login-shell dashes, or
+    /// Windows executable extensions.
     pub fn of(name: &str) -> Option<Brand> {
-        Some(match name.to_lowercase().as_str() {
+        Self::of_normalized(&normalize_process_name(name))
+    }
+
+    fn of_normalized(normalized: &str) -> Option<Brand> {
+        Some(match normalized {
             "claude" | "claude-code" | "claudecode" => Brand::ClaudeCode,
             "codex" => Brand::Codex,
             "gemini" | "gemini-cli" => Brand::GeminiCli,
             "opencode" => Brand::Opencode,
             "github-copilot" | "copilot" => Brand::GithubCopilot,
-            "cursor" => Brand::Cursor,
-            "kimi" => Brand::Kimi,
+            "cursor" | "cursor-agent" | "cursor_agent" => Brand::Cursor,
+            "kimi" | "kimi-cli" | "kimi_cli" => Brand::Kimi,
             "grok" => Brand::Grok,
             "pi" => Brand::Pi,
             "devin" => Brand::Devin,
@@ -103,8 +109,10 @@ impl Brand {
             "hermes" => Brand::Hermes,
             "letta" => Brand::Letta,
             "mastracode" | "mastra-code" | "mastra" => Brand::MastraCode,
+            "trae" | "traecli" | "trae-cli" | "trae_cli" | "traex" | "trae-agent"
+            | "trae_agent" => Brand::Trae,
             "prime-agent" | "prime_agent" | "prime" => Brand::PrimeAgent,
-            "antigravity" | "antigravity-cli" | "antigravity_cli" => Brand::Antigravity,
+            "antigravity" | "antigravity-cli" | "antigravity_cli" | "agy" => Brand::Antigravity,
             _ => return None,
         })
     }
@@ -163,40 +171,107 @@ pub(crate) fn dark_logo(file: &str) -> Option<&'static str> {
     Some(brand.svg(true))
 }
 
-/// What to draw for an agent.
+/// What to draw for an agent or detected foreground process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentMark {
     /// A known agent, by its color logo.
     Brand(Brand),
-    /// A monochrome icon: a terminal for no agent at all, and a bot for an
-    /// agent this app does not know.
+    /// A monochrome icon for a recognized shell or CLI tool.
     Icon(Icon),
 }
 
-/// The mark of the agent named `name`. Agents use explicit known identities:
-/// an unknown agent keeps its real name and gets [`Icon::Bot`] rather than
-/// pretending to be a similar brand.
+fn normalize_process_name(name: &str) -> String {
+    let base = name.trim().rsplit(['/', '\\']).next().unwrap_or("");
+    let stripped = base.strip_prefix('-').unwrap_or(base).to_lowercase();
+    for ext in [".exe", ".cmd", ".bat"] {
+        if let Some(stem) = stripped.strip_suffix(ext) {
+            return stem.to_owned();
+        }
+    }
+    stripped
+}
+
+fn is_versioned(name: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|prefix| {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            let mut chars = rest.chars();
+            chars.next().is_some_and(|c| c.is_ascii_digit())
+                && chars.all(|c| c.is_ascii_digit() || c == '.')
+        } else {
+            false
+        }
+    })
+}
+
+fn process_icon(normalized: &str) -> Option<Icon> {
+    match normalized {
+        "" | "zsh" | "bash" | "sh" | "fish" | "nu" | "nushell" | "dash" | "ash" | "ksh"
+        | "mksh" | "tcsh" | "csh" | "elvish" | "xonsh" | "pwsh" | "powershell" | "cmd"
+        | "shell" | "terminal" | "login" | "su" | "sudo" | "tmux" | "screen" | "zellij"
+        | "herdr" | "hc" => Some(Icon::Terminal),
+        "gh" => Some(Icon::Github),
+        "git" | "lazygit" | "tig" | "gitui" | "jj" | "hg" | "svn" | "delta" => {
+            Some(Icon::GitBranch)
+        }
+        "ssh" | "mosh" | "scp" | "sftp" | "rsync" | "psql" | "mysql" | "mariadb" | "sqlite3"
+        | "redis-cli" | "mongosh" | "clickhouse-client" => Some(Icon::Server),
+        "docker" | "podman" | "nerdctl" | "kubectl" | "k9s" | "helm" | "minikube" | "kind"
+        | "lima" | "limactl" | "colima" | "orb" | "orbctl" | "vagrant" | "devcontainer"
+        | "cage" | "claude-cage" => Some(Icon::Box),
+        "vim" | "nvim" | "vi" | "nano" | "emacs" | "hx" | "helix" | "micro" | "kak" | "joe"
+        | "pico" => Some(Icon::Pencil),
+        "less" | "more" | "man" | "bat" | "cat" | "tail" | "head" | "jq" | "yq" => Some(Icon::File),
+        "rg" | "ripgrep" | "grep" | "egrep" | "fgrep" | "ag" | "fd" | "find" | "fzf" => {
+            Some(Icon::Search)
+        }
+        "cargo" | "rustc" | "rustup" | "zig" | "go" | "gofmt" | "node" | "nodejs" | "npm"
+        | "npx" | "pnpm" | "yarn" | "bun" | "bunx" | "deno" | "python" | "py" | "uv" | "uvx"
+        | "pip" | "poetry" | "pytest" | "mypy" | "ruff" | "ruby" | "bundle" | "rails" | "perl"
+        | "php" | "composer" | "java" | "javac" | "mvn" | "gradle" | "gradlew" | "kotlin"
+        | "scala" | "sbt" | "dotnet" | "swift" | "clang" | "clang++" | "gcc" | "g++" | "cc"
+        | "c++" | "make" | "gmake" | "cmake" | "ninja" | "meson" | "just" | "bazel" | "buck2"
+        | "tsc" | "tsx" | "vite" | "vitest" | "jest" | "eslint" | "biome" | "prettier"
+        | "webpack" | "esbuild" | "gdb" | "lldb" => Some(Icon::Code),
+        "curl" | "wget" | "http" | "https" | "xh" | "ngrok" | "cloudflared" | "caddy" | "nginx"
+        | "ping" | "dig" | "nslookup" | "nc" | "netcat" | "socat" | "tcpdump" | "tailscale"
+        | "sshuttle" => Some(Icon::Globe),
+        "top" | "htop" | "btop" | "atop" | "glances" | "watch" | "vmstat" | "iostat" | "dstat"
+        | "sar" => Some(Icon::Activity),
+        _ if is_versioned(
+            normalized,
+            &[
+                "python", "pip", "node", "ruby", "php", "perl", "gcc", "clang", "lua",
+            ],
+        ) =>
+        {
+            Some(Icon::Code)
+        }
+        _ => None,
+    }
+}
+
+/// The mark of the agent or foreground process named `name`, if it is a known
+/// brand or a recognized shell / CLI tool. Unrecognized agents and unknown
+/// processes return `None` so callers render no icon.
 ///
 /// ```
 /// use herdr_design::{AgentMark, Brand, Icon, agent_mark, brand};
 ///
-/// assert_eq!(agent_mark("claude-code"), AgentMark::Brand(Brand::ClaudeCode));
-/// assert_eq!(agent_mark(""), AgentMark::Icon(Icon::Terminal));
-/// assert_eq!(agent_mark("zsh"), AgentMark::Icon(Icon::Bot));
+/// assert_eq!(agent_mark("claude-code"), Some(AgentMark::Brand(Brand::ClaudeCode)));
+/// assert_eq!(agent_mark(""), Some(AgentMark::Icon(Icon::Terminal)));
+/// assert_eq!(agent_mark("zsh"), Some(AgentMark::Icon(Icon::Terminal)));
+/// assert_eq!(agent_mark("aider"), None);
 ///
 /// // A dark window draws a logo's black ink white.
 /// assert_ne!(brand("cursor", false), brand("cursor", true));
 /// assert_eq!(brand("zsh", true), None);
 /// ```
-pub fn agent_mark(name: &str) -> AgentMark {
-    match Brand::of(name) {
-        Some(brand) => AgentMark::Brand(brand),
-        None => AgentMark::Icon(if name.is_empty() {
-            Icon::Terminal
-        } else {
-            Icon::Bot
-        }),
+pub fn agent_mark(name: &str) -> Option<AgentMark> {
+    let normalized = normalize_process_name(name);
+    if let Some(brand) = Brand::of_normalized(&normalized) {
+        return Some(AgentMark::Brand(brand));
     }
+    process_icon(&normalized).map(AgentMark::Icon)
 }
 
 /// The color logo of the agent named `name`, if it is one this app knows. In a
@@ -301,7 +376,9 @@ mod tests {
             "github-copilot",
             "copilot",
             "cursor",
+            "cursor-agent",
             "kimi",
+            "kimi-cli",
             "grok",
             "pi",
             "devin",
@@ -310,8 +387,13 @@ mod tests {
             "qwen",
             "antigravity",
             "antigravity_cli",
+            "agy",
             "oh-my-pi",
             "mastra",
+            "trae",
+            "traecli",
+            "trae-cli",
+            "traex",
             "prime",
         ] {
             assert!(brand(name, false).is_some(), "{name} has no color mark");
@@ -333,14 +415,56 @@ mod tests {
                 "an unknown agent got a brand mark: {name}"
             );
         }
-        assert_eq!(agent_mark(""), AgentMark::Icon(Icon::Terminal));
-        assert_eq!(agent_mark("shell"), AgentMark::Icon(Icon::Bot));
-        assert_eq!(agent_mark("Codex"), AgentMark::Brand(Brand::Codex));
+        assert_eq!(agent_mark(""), Some(AgentMark::Icon(Icon::Terminal)));
+        assert_eq!(agent_mark("shell"), Some(AgentMark::Icon(Icon::Terminal)));
+        assert_eq!(agent_mark("Codex"), Some(AgentMark::Brand(Brand::Codex)));
+        assert_eq!(
+            agent_mark("codex.exe"),
+            Some(AgentMark::Brand(Brand::Codex))
+        );
+        assert_eq!(
+            agent_mark("agy"),
+            Some(AgentMark::Brand(Brand::Antigravity))
+        );
         assert_eq!(
             brand("claude", false),
             Some(Brand::ClaudeCode.svg(false)),
             "claude light mark is not the color logo"
         );
+    }
+
+    #[test]
+    fn process_marks_distinguish_shells_tools_and_omit_unknown_agents() {
+        assert_eq!(agent_mark("zsh"), Some(AgentMark::Icon(Icon::Terminal)));
+        assert_eq!(agent_mark("-zsh"), Some(AgentMark::Icon(Icon::Terminal)));
+        assert_eq!(
+            agent_mark("/bin/bash"),
+            Some(AgentMark::Icon(Icon::Terminal))
+        );
+        assert_eq!(agent_mark("shell"), Some(AgentMark::Icon(Icon::Terminal)));
+        assert_eq!(
+            agent_mark("codex.exe"),
+            Some(AgentMark::Brand(Brand::Codex))
+        );
+        assert_eq!(
+            agent_mark("agy"),
+            Some(AgentMark::Brand(Brand::Antigravity))
+        );
+        assert_eq!(agent_mark("git"), Some(AgentMark::Icon(Icon::GitBranch)));
+        assert_eq!(agent_mark("gh"), Some(AgentMark::Icon(Icon::Github)));
+        assert_eq!(agent_mark("ssh"), Some(AgentMark::Icon(Icon::Server)));
+        assert_eq!(agent_mark("docker"), Some(AgentMark::Icon(Icon::Box)));
+        assert_eq!(agent_mark("nvim"), Some(AgentMark::Icon(Icon::Pencil)));
+        assert_eq!(agent_mark("less"), Some(AgentMark::Icon(Icon::File)));
+        assert_eq!(agent_mark("rg"), Some(AgentMark::Icon(Icon::Search)));
+        assert_eq!(agent_mark("cargo"), Some(AgentMark::Icon(Icon::Code)));
+        assert_eq!(agent_mark("python3.12"), Some(AgentMark::Icon(Icon::Code)));
+        assert_eq!(agent_mark("curl"), Some(AgentMark::Icon(Icon::Globe)));
+        assert_eq!(agent_mark("htop"), Some(AgentMark::Icon(Icon::Activity)));
+        assert_eq!(agent_mark("aider"), None);
+        assert_eq!(agent_mark("swe-agent"), None);
+        assert_eq!(agent_mark("unknown-agent"), None);
+        assert_eq!(agent_mark("brew"), None);
     }
 
     #[test]
@@ -358,6 +482,8 @@ mod tests {
             "qwen",
             "antigravity",
             "omp",
+            "trae",
+            "traecli",
         ] {
             assert_eq!(
                 brand(name, false),
@@ -367,7 +493,9 @@ mod tests {
         }
         for name in [
             "cursor",
+            "cursor-agent",
             "kimi",
+            "kimi-cli",
             "grok",
             "pi",
             "kilo",
@@ -423,7 +551,7 @@ mod tests {
                 logo.path()
             );
         }
-        assert_eq!(Brand::ALL.len(), 20);
+        assert_eq!(Brand::ALL.len(), 21);
     }
 
     #[test]

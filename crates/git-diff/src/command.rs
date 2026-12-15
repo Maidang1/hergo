@@ -1,10 +1,50 @@
 use crate::{Error, MAX_OUTPUT};
-use std::{process::Stdio, time::Duration};
+use std::{future::Future, path::Path, pin::Pin, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
     time::{Instant, sleep_until, timeout},
 };
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type GitRunner =
+    Arc<dyn Fn(String, Vec<String>) -> BoxFuture<'static, Result<Vec<u8>, Error>> + Send + Sync>;
+pub type WorkingFileReader =
+    Arc<dyn Fn(String, String) -> BoxFuture<'static, Result<WorkingFile, Error>> + Send + Sync>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkingFile {
+    Text(Vec<u8>),
+    Large,
+    Other,
+}
+
+#[derive(Clone)]
+pub struct GitBackend {
+    pub is_remote: bool,
+    pub run_git: GitRunner,
+    pub read_working: WorkingFileReader,
+}
+
+impl GitBackend {
+    #[must_use]
+    pub fn local() -> Self {
+        Self {
+            is_remote: false,
+            run_git: Arc::new(|root, args| {
+                Box::pin(async move {
+                    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                    run(&root, &arg_refs).await
+                })
+            }),
+            read_working: Arc::new(|root, path| {
+                Box::pin(
+                    async move { crate::git::read_local_working(&root, Path::new(&path)).await },
+                )
+            }),
+        }
+    }
+}
 
 async fn bounded(mut reader: impl AsyncRead + Unpin) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();

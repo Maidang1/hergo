@@ -103,6 +103,7 @@ pub(crate) fn source(path: &str) -> Source {
         workspaces: vec![WorkspaceSource {
             id: "w".into(),
             path: path.into(),
+            machine: None,
             panes: Vec::new(),
         }],
     }
@@ -199,6 +200,7 @@ fn sources_and_sha256_fingerprints_follow_snapshot_order() {
         workspaces: vec![WorkspaceSnapshot {
             id: "w".into(),
             checkout_path: "".into(),
+            machine: None,
             tabs: vec![TabSnapshot {
                 id: "t".into(),
                 panes: vec![
@@ -535,4 +537,79 @@ async fn inherited_git_environment_cannot_redirect_metadata() {
         "{}",
         String::from_utf8_lossy(&result.stdout)
     );
+}
+
+#[tokio::test]
+async fn remote_collector_resolves_git_and_ss_fallback_ports() {
+    use crate::command::MachineCommandRunner;
+    let runner: MachineCommandRunner = Arc::new(|machine, name, args| {
+        let machine = machine.map(str::to_owned);
+        let name = name.to_owned();
+        let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        Box::pin(async move {
+            assert_eq!(machine.as_deref(), Some("vps"));
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            match (name.as_str(), arg_refs.as_slice()) {
+                ("git", ["-C", "/srv/app", "rev-parse", "--show-toplevel"]) => out("/srv/app\n"),
+                (
+                    "git",
+                    [
+                        "-C",
+                        "/srv/app",
+                        "symbolic-ref",
+                        "--quiet",
+                        "--short",
+                        "HEAD",
+                    ],
+                ) => out("main\n"),
+                (
+                    "git",
+                    [
+                        "-C",
+                        "/srv/app",
+                        "rev-list",
+                        "--left-right",
+                        "--count",
+                        "HEAD...@{upstream}",
+                    ],
+                ) => out("2\t0\n"),
+                ("git", ["-C", "/srv/app", "config", "--get", "remote.origin.url"]) => {
+                    out("git@github.com:org/app.git\n")
+                }
+                ("ps", ["-axo", "pid=,ppid=,lstart="]) => out(PROCESSES),
+                ("lsof", _) => Err(CommandError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "lsof missing",
+                ))),
+                ("ss", ["-tlnp"]) => out(
+                    "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n\
+                     LISTEN 0      128          0.0.0.0:5173      0.0.0.0:*     users:((\"vite\",pid=202,fd=12))\n\
+                     LISTEN 0      128          0.0.0.0:9999      0.0.0.0:*     users:((\"other\",pid=999,fd=9))\n",
+                ),
+                other => panic!("unexpected remote cmd: {other:?}"),
+            }
+        })
+    });
+    let process_info: ProcessInfo = Arc::new(|_, pane| {
+        Box::pin(async move { Ok((pane.terminal_id == "vps/t1").then_some(101)) })
+    });
+    let source = Source {
+        target_id: 1,
+        workspaces: vec![WorkspaceSource {
+            id: "ws-remote".into(),
+            path: "/srv/app".into(),
+            machine: Some("vps".into()),
+            panes: vec![PaneSource {
+                id: "vps/t1".into(),
+                terminal_id: "vps/t1".into(),
+            }],
+        }],
+    };
+    let pub_snap = crate::collector::collect_once_on(&source, &runner, &process_info).await;
+    let info = &pub_snap.get("ws-remote").unwrap().info;
+    assert_eq!(info.branch, "main");
+    assert_eq!(info.ahead, 2);
+    assert_eq!(info.remote, "github");
+    assert_eq!(info.ports, vec![5173]);
+    assert!(info.ports_known);
 }

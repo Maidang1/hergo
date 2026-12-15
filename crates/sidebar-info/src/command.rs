@@ -31,6 +31,30 @@ pub type CommandRunner = Arc<
     dyn Fn(&str, &[&str]) -> BoxFuture<'static, Result<CommandOutput, CommandError>> + Send + Sync,
 >;
 
+/// A machine-scoped command runner where `machine == None` runs locally and
+/// `Some(name)` executes on a remote `herdr-core` machine (e.g. via `machine.exec`).
+pub type MachineCommandRunner = Arc<
+    dyn Fn(Option<&str>, &str, &[&str]) -> BoxFuture<'static, Result<CommandOutput, CommandError>>
+        + Send
+        + Sync,
+>;
+
+/// Wraps a local [`CommandRunner`] into a [`MachineCommandRunner`] that rejects remote targets.
+pub fn local_machine_runner(run: CommandRunner) -> MachineCommandRunner {
+    Arc::new(move |machine, name, args| {
+        if machine.is_some() {
+            Box::pin(async {
+                Err(CommandError::Io(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "remote machine execution requires a MachineCommandRunner",
+                )))
+            })
+        } else {
+            run(name, args)
+        }
+    })
+}
+
 /// What one command produced.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommandOutput {

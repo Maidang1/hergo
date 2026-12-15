@@ -7,7 +7,7 @@ use crate::wire::{self, Frame, FrameKind, SizeControl, read_frame, write_frame};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -149,7 +149,7 @@ impl CoreClient {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "hello",
-            "params": { "framed": true }
+            "params": { "framed": true, "generation": 1 }
         });
         let line = format!("{hello_req}\n");
         write_half.write_all(line.as_bytes()).await?;
@@ -380,6 +380,14 @@ impl CoreClient {
         &self.hello
     }
 
+    pub fn supports_method(&self, method: &str) -> bool {
+        self.hello.methods.is_empty() || self.hello.methods.iter().any(|m| m == method)
+    }
+
+    pub fn supports_feature(&self, feature: &str) -> bool {
+        self.hello.features.iter().any(|f| f == feature)
+    }
+
     pub fn is_closed(&self) -> bool {
         *self.closed_tx.borrow()
     }
@@ -516,16 +524,35 @@ impl CoreClient {
         wait: bool,
         force: bool,
     ) -> Result<SendResult, ClientError> {
-        self.call(
-            "terminal.send",
-            &json!({
-                "terminal": terminal,
-                "text": text,
-                "wait": wait,
-                "force": force,
-            }),
-        )
+        self.terminal_send_params(&SendParams {
+            terminal: terminal.to_owned(),
+            text: text.to_owned(),
+            wait,
+            force,
+            ..Default::default()
+        })
         .await
+    }
+
+    pub async fn terminal_send_params(
+        &self,
+        params: &SendParams,
+    ) -> Result<SendResult, ClientError> {
+        let mut body = serde_json::Map::new();
+        body.insert("terminal".into(), json!(params.terminal));
+        body.insert("text".into(), json!(params.text));
+        body.insert("wait".into(), json!(params.wait));
+        body.insert("force".into(), json!(params.force));
+        if let Some(status) = &params.if_status {
+            body.insert("if".into(), json!(status));
+        }
+        if let Some(timeout) = params.timeout {
+            body.insert("timeout".into(), json!(timeout));
+        }
+        if let Some(caller) = &params.caller {
+            body.insert("caller".into(), json!(caller));
+        }
+        self.call("terminal.send", &Value::Object(body)).await
     }
 
     pub async fn terminal_keys(
@@ -536,6 +563,18 @@ impl CoreClient {
         self.call_raw(
             "terminal.keys",
             json!({ "terminal": terminal, "keys": keys }),
+        )
+        .await
+    }
+
+    pub async fn terminal_keys_info(
+        &self,
+        terminal: &str,
+        keys: &[String],
+    ) -> Result<KeysResult, ClientError> {
+        self.call(
+            "terminal.keys",
+            &json!({ "terminal": terminal, "keys": keys }),
         )
         .await
     }
@@ -551,6 +590,20 @@ impl CoreClient {
             params.insert("timeout".into(), json!(t));
         }
         self.call_raw("terminal.interrupt", Value::Object(params))
+            .await
+    }
+
+    pub async fn terminal_interrupt_info(
+        &self,
+        terminal: &str,
+        timeout_secs: Option<f64>,
+    ) -> Result<InterruptResult, ClientError> {
+        let mut params = serde_json::Map::new();
+        params.insert("terminal".into(), json!(terminal));
+        if let Some(t) = timeout_secs {
+            params.insert("timeout".into(), json!(t));
+        }
+        self.call("terminal.interrupt", &Value::Object(params))
             .await
     }
 
@@ -596,9 +649,23 @@ impl CoreClient {
         docs: &[String],
         labels: Option<HashMap<String, String>>,
     ) -> Result<SubscribeResult, ClientError> {
+        self.events_subscribe_with(terminal, None, docs, labels)
+            .await
+    }
+
+    pub async fn events_subscribe_with(
+        &self,
+        terminal: Option<&str>,
+        children_of: Option<&str>,
+        docs: &[String],
+        labels: Option<HashMap<String, String>>,
+    ) -> Result<SubscribeResult, ClientError> {
         let mut params = serde_json::Map::new();
         if let Some(t) = terminal {
             params.insert("terminal".into(), json!(t));
+        }
+        if let Some(parent) = children_of {
+            params.insert("children_of".into(), json!(parent));
         }
         if !docs.is_empty() {
             params.insert("docs".into(), json!(docs));
@@ -736,23 +803,52 @@ impl CoreClient {
         cwd: Option<&str>,
         timeout_secs: Option<f64>,
     ) -> Result<ExecResult, ClientError> {
-        let mut params = serde_json::Map::new();
-        if let Some(on) = on {
-            params.insert("on".into(), json!(on));
+        self.machine_exec_params(&ExecParams {
+            on: on.map(str::to_owned),
+            argv: argv.to_vec(),
+            line: line.map(str::to_owned),
+            cwd: cwd.map(str::to_owned),
+            env: BTreeMap::new(),
+            input: None,
+            timeout: timeout_secs,
+        })
+        .await
+    }
+
+    pub async fn machine_exec_params(
+        &self,
+        params: &ExecParams,
+    ) -> Result<ExecResult, ClientError> {
+        use base64::Engine as _;
+        let mut body = serde_json::Map::new();
+        if let Some(on) = &params.on {
+            body.insert("on".into(), json!(on));
         }
-        if !argv.is_empty() {
-            params.insert("argv".into(), json!(argv));
+        if !params.argv.is_empty() {
+            body.insert("argv".into(), json!(params.argv));
         }
-        if let Some(line) = line {
-            params.insert("line".into(), json!(line));
+        if let Some(line) = &params.line {
+            body.insert("line".into(), json!(line));
         }
-        if let Some(cwd) = cwd {
-            params.insert("cwd".into(), json!(cwd));
+        if let Some(cwd) = &params.cwd {
+            body.insert("cwd".into(), json!(cwd));
         }
-        if let Some(t) = timeout_secs {
-            params.insert("timeout".into(), json!(t));
+        if !params.env.is_empty() {
+            body.insert("env".into(), json!(params.env));
         }
-        self.call("machine.exec", &Value::Object(params)).await
+        if let Some(input) = &params.input {
+            if input.len() > 8 * 1024 * 1024 {
+                return Err(ClientError::Handshake(
+                    "machine.exec input must be at most 8 MB".into(),
+                ));
+            }
+            let encoded = base64::engine::general_purpose::STANDARD.encode(input);
+            body.insert("input".into(), json!(encoded));
+        }
+        if let Some(t) = params.timeout {
+            body.insert("timeout".into(), json!(t));
+        }
+        self.call("machine.exec", &Value::Object(body)).await
     }
 
     pub async fn network_status(&self) -> Result<NetworkStatusResult, ClientError> {
@@ -768,9 +864,30 @@ impl CoreClient {
         admin: bool,
         ttl: Option<&str>,
     ) -> Result<NetworkInviteResult, ClientError> {
+        self.network_invite_create_with(&NetworkInviteCreateOptions {
+            admin,
+            ttl: ttl.map(str::to_owned),
+            ..Default::default()
+        })
+        .await
+    }
+
+    pub async fn network_invite_create_with(
+        &self,
+        opts: &NetworkInviteCreateOptions,
+    ) -> Result<NetworkInviteResult, ClientError> {
         let mut params = serde_json::Map::new();
-        params.insert("admin".into(), json!(admin));
-        if let Some(ttl) = ttl {
+        params.insert("admin".into(), json!(opts.admin));
+        if opts.hidden {
+            params.insert("hidden".into(), json!(true));
+        }
+        if let Some(inbound) = opts.inbound.as_deref().filter(|s| !s.trim().is_empty()) {
+            params.insert("inbound".into(), json!(inbound));
+        }
+        if let Some(outbound) = opts.outbound.as_deref().filter(|s| !s.trim().is_empty()) {
+            params.insert("outbound".into(), json!(outbound));
+        }
+        if let Some(ttl) = opts.ttl.as_deref().filter(|s| !s.trim().is_empty()) {
             params.insert("ttl".into(), json!(ttl));
         }
         self.call("network.invite.create", &Value::Object(params))
@@ -1051,7 +1168,7 @@ async fn handle_inbound_frame(
                         match serde_json::from_value::<AttachResult>(res_val) {
                             Ok(res) => {
                                 let (ch_tx, ch_rx) = mpsc::channel(ATTACH_CHANNEL_CAP);
-                                let leads = if res.size_control { true } else { !observe };
+                                let leads = !observe;
                                 let (size_tx, size_rx) = watch::channel(SizeControl {
                                     cols: res.terminal.cols,
                                     rows: res.terminal.rows,

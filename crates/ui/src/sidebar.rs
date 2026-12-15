@@ -1,21 +1,30 @@
 //! Original Hergo frameless macOS sidebar rendered directly over `p.shell`.
-use std::{cell::Cell, collections::BTreeMap, rc::Rc};
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    rc::Rc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use gpui::{
-    AnyElement, App, Context, CursorStyle, FontWeight, Render, Window, WindowControlArea, div,
-    prelude::*, px,
+    AnimationExt as _, AnyElement, App, Context, CursorStyle, FontWeight, Render, SharedString,
+    SpringAnimation, Transformation, Window, WindowControlArea, div, prelude::*, px, radians,
+    relative,
 };
 use gpui_component::tooltip::Tooltip;
-use herdr_design::{Color, Icon, MENU_PADDING, agent_mark};
+use herdr_design::{Color, Icon, MENU_PADDING, Palette, agent_mark};
 use herdr_sidebar_info::Entry;
-use herdr_workspace::machine::MachineState;
+use herdr_workspace::machine::{MachineInfo, MachineState};
 use herdr_workspace::projection::{AgentFilter, AgentProjection, SpaceProjection};
 use herdr_workspace::status::ProgramState;
 
 use crate::{
-    chrome::icon_button,
+    chrome::{icon_button, spinning_icon_button},
     settings::{Field, text_field},
-    state::{ConnectionState, SettingsSection, SidebarProps, UiAction, UiCommandSink, emit},
+    state::{
+        ConnectionState, DialogKind, FinishedTerminalRow, SettingsSection, SidebarProps, UiAction,
+        UiCommandSink, emit,
+    },
     status_mark,
 };
 
@@ -340,9 +349,73 @@ fn space_row(
     .into_any_element()
 }
 
+fn format_elapsed(status_ms: Option<u64>, now_ms: u64) -> Option<String> {
+    let since = status_ms?;
+    let secs = now_ms.saturating_sub(since) / 1000;
+    if secs < 60 {
+        Some(format!("{secs}s"))
+    } else if secs < 3600 {
+        Some(format!("{}m", secs / 60))
+    } else {
+        Some(format!("{}h", secs / 3600))
+    }
+}
+
+fn matches_agent_query(query: &str, agent: &AgentProjection) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    if let Some((raw_key, raw_val)) = q.split_once('=') {
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        if !key.is_empty() {
+            return agent.labels.iter().any(|(k, v)| {
+                k.to_ascii_lowercase() == key
+                    && (val.is_empty() || v.to_ascii_lowercase().contains(val))
+            });
+        }
+    }
+    [
+        agent.agent_name.as_str(),
+        agent.title.as_str(),
+        agent.space_name.as_deref().unwrap_or(""),
+        agent.status_msg.as_str(),
+        agent.cwd.as_str(),
+    ]
+    .iter()
+    .any(|part| part.to_ascii_lowercase().contains(&q))
+        || agent.labels.iter().any(|(k, v)| {
+            k.to_ascii_lowercase().contains(&q) || v.to_ascii_lowercase().contains(&q)
+        })
+}
+
+fn machine_status_badge(
+    state: MachineState,
+    why: Option<&str>,
+    p: &Palette,
+) -> (Color, &'static str, bool, bool) {
+    match state {
+        MachineState::Connected => (p.success, "Connected", true, false),
+        MachineState::Connecting => (p.secondary, "Connecting…", false, true),
+        MachineState::NeedsLogin => (p.warning, "Needs login", false, false),
+        MachineState::NeedsUpdate => (p.warning, "Needs update", true, false),
+        MachineState::InboundOnly => (p.accent, "Inbound only", true, false),
+        MachineState::Blocked => (p.danger, "Blocked", false, false),
+        MachineState::Unreachable | MachineState::Other(_) => {
+            if why.is_some_and(|w| !w.is_empty()) {
+                (p.warning, "Unreachable", false, false)
+            } else {
+                (p.warning, "Connection unavailable", false, false)
+            }
+        }
+    }
+}
+
 fn agent_row(
     agent: &AgentProjection,
     grouped: bool,
+    now_ms: u64,
     props: &SidebarProps,
     sink: &UiCommandSink,
     cx: &App,
@@ -363,6 +436,18 @@ fn agent_row(
         Some(ProgramState::Idle) | None => p.tertiary,
         other => status_mark::color(other, &p),
     };
+    let indent = (agent.depth.min(4) as f32) * 12.0;
+    let elapsed = format_elapsed(agent.status_ms, now_ms);
+    let subline = if !agent.status_msg.trim().is_empty() {
+        agent.status_msg.clone()
+    } else if !grouped {
+        agent
+            .space_name
+            .clone()
+            .unwrap_or_else(|| "Unassigned".into())
+    } else {
+        String::new()
+    };
     let tooltip = format!(
         "{} · {}\n{}\n{}",
         agent.title, status_text, agent.cwd, agent.status_msg
@@ -374,8 +459,10 @@ fn agent_row(
         .gap(px(8.))
         .w_full()
         .min_w_0()
-        .px(px(8.))
+        .pl(px(8. + indent))
+        .pr(px(8.))
         .py(px(5.))
+        .when(agent.depth > 0, |d| d.border_l_1().border_color(p.border))
         .rounded(px(props.theme.shape.row))
         .cursor_pointer()
         .focusable()
@@ -386,11 +473,9 @@ fn agent_row(
         .aria_label(tooltip.clone())
         .aria_selected(selected)
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-        .child(agent_mark(&agent.agent_name).into_element(
-            props.theme.is_dark,
-            px(15.),
-            p.secondary,
-        ))
+        .when_some(agent_mark(&agent.agent_name), |d, mark| {
+            d.child(mark.into_element(props.theme.is_dark, px(15.), p.secondary))
+        })
         .child(
             div()
                 .flex()
@@ -399,21 +484,58 @@ fn agent_row(
                 .min_w_0()
                 .child(
                     div()
-                        .truncate()
-                        .text_size(px(13.))
-                        .child(agent.agent_name.clone()),
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.))
+                                .child(agent.agent_name.clone()),
+                        )
+                        .when(agent.keep, |d| {
+                            d.child(div().text_size(px(10.)).text_color(p.accent).child("keep"))
+                        }),
                 )
-                .when(!grouped, |d| {
+                .when(!subline.is_empty(), |d| {
                     d.child(
                         div()
                             .truncate()
                             .text_size(px(11.))
                             .text_color(p.secondary)
+                            .child(subline),
+                    )
+                })
+                .when_some(agent.progress, |d, pct| {
+                    let clamped = pct.min(100);
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .mt(px(2.))
                             .child(
-                                agent
-                                    .space_name
-                                    .clone()
-                                    .unwrap_or_else(|| "Unassigned".into()),
+                                div()
+                                    .flex_1()
+                                    .h(px(3.))
+                                    .rounded_full()
+                                    .bg(gpui::Hsla::from(p.border))
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(f32::from(clamped) / 100.0))
+                                            .rounded_full()
+                                            .bg(gpui::Hsla::from(p.accent)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(p.tertiary)
+                                    .child(format!("{clamped}%")),
                             ),
                     )
                 }),
@@ -429,6 +551,14 @@ fn agent_row(
                     &props.theme,
                     cx,
                 ))
+                .when(agent.first_message_error.is_some(), |d| {
+                    d.child(
+                        div()
+                            .size(px(5.))
+                            .rounded_full()
+                            .bg(gpui::Hsla::from(p.danger)),
+                    )
+                })
                 .when(agent.unread, |d| {
                     d.child(
                         div()
@@ -441,7 +571,10 @@ fn agent_row(
                     div()
                         .text_size(px(11.))
                         .text_color(status_tint)
-                        .child(status_text),
+                        .child(match elapsed {
+                            Some(e) => format!("{status_text} · {e}"),
+                            None => status_text,
+                        }),
                 ),
         )
         .on_click(move |_, window, cx| {
@@ -468,12 +601,121 @@ fn agent_row(
         .into_any_element()
 }
 
+fn finished_terminal_row(
+    row: &FinishedTerminalRow,
+    props: &SidebarProps,
+    sink: &UiCommandSink,
+) -> AnyElement {
+    let p = props.theme.palette;
+    let status = match (row.exit_code, row.signal, row.reason.as_deref()) {
+        (Some(code), _, _) => format!("exit {code}"),
+        (_, Some(sig), _) => format!("sig {sig}"),
+        (_, _, Some(r)) => r.to_owned(),
+        _ => "finished".to_owned(),
+    };
+    div()
+        .id(format!("sidebar-finished-{}", row.address))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .w_full()
+        .min_w_0()
+        .px(px(8.))
+        .py(px(3.))
+        .rounded(px(props.theme.shape.row))
+        .hover(move |d| d.bg(gpui::Hsla::from(p.hover)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(p.secondary)
+                        .child(row.title.clone()),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(10.5))
+                        .text_color(p.tertiary)
+                        .child(match row.machine.as_deref() {
+                            Some(m) => format!("{m} · {status}"),
+                            None => status,
+                        }),
+                ),
+        )
+        .child(icon_button(
+            format!("fin-view-{}", row.address),
+            Icon::File,
+            "View output",
+            false,
+            UiAction::ReadTerminalOutput {
+                address: row.address.clone(),
+                lines: 2000,
+            },
+            &props.theme,
+            sink,
+        ))
+        .child(icon_button(
+            format!("fin-restart-{}", row.address),
+            Icon::RotateCw,
+            "Restart terminal",
+            false,
+            UiAction::RestartPane(row.address.clone()),
+            &props.theme,
+            sink,
+        ))
+        .child(icon_button(
+            format!("fin-rm-{}", row.address),
+            Icon::Trash2,
+            "Remove terminal",
+            false,
+            UiAction::RemoveTerminal(row.address.clone()),
+            &props.theme,
+            sink,
+        ))
+        .into_any_element()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MachineKind {
+    Local,
+    Ssh,
+    Via,
+    Network,
+}
+
+impl MachineKind {
+    fn from_machine(machine: &MachineInfo) -> Self {
+        if machine.network {
+            Self::Network
+        } else if machine.via || machine.temporary {
+            Self::Via
+        } else {
+            Self::Ssh
+        }
+    }
+
+    const fn icon(self) -> Icon {
+        match self {
+            Self::Local => Icon::Monitor,
+            Self::Ssh => Icon::Server,
+            Self::Via => Icon::Box,
+            Self::Network => Icon::Network,
+        }
+    }
+}
+
 struct MachineGroup<'a> {
     machine: Option<String>,
+    kind: MachineKind,
     title: String,
     dot_color: Color,
     status_label: &'static str,
     ready: bool,
+    connecting: bool,
     spaces: Vec<&'a SpaceProjection>,
 }
 
@@ -492,16 +734,20 @@ fn machine_header(
     let key = machine.cloned().unwrap_or_default();
     let toggle_sink = sink.clone();
     let toggle_key = key.clone();
-    let icon = if machine.is_some() {
-        Icon::Globe
-    } else {
-        Icon::Terminal
-    };
-    let disclosure = if collapsed {
-        Icon::ChevronRight
-    } else {
-        Icon::ChevronDown
-    };
+    let icon = group.kind.icon();
+    let disclosure = Icon::ChevronRight
+        .svg(p.tertiary)
+        .size(px(11.))
+        .flex_shrink_0()
+        .with_spring(
+            SharedString::from(format!("machine-chevron-{key}")),
+            SpringAnimation::new(crate::motion::CHEVRON_SPRING).to(if collapsed {
+                0.0_f32
+            } else {
+                std::f32::consts::FRAC_PI_2
+            }),
+            |el, rad| el.with_transformation(Transformation::rotate(radians(rad))),
+        );
     let action_btn = if can_create {
         icon_button(
             format!("machine-new-{key}"),
@@ -514,22 +760,24 @@ fn machine_header(
         )
         .size(px(23.))
     } else if let Some(name) = machine {
-        icon_button(
+        spinning_icon_button(
             format!("machine-retry-{key}"),
             Icon::RotateCw,
             format!("Connect to {title}"),
             false,
+            group.connecting,
             UiAction::ConnectMachine(name.clone()),
             &props.theme,
             sink,
         )
         .size(px(23.))
     } else {
-        icon_button(
+        spinning_icon_button(
             format!("machine-retry-{key}"),
             Icon::RotateCw,
             "Reconnect core",
             false,
+            group.connecting,
             UiAction::ReconnectCore,
             &props.theme,
             sink,
@@ -570,7 +818,7 @@ fn machine_header(
                         .rounded_full()
                         .bg(gpui::Hsla::from(dot_color)),
                 )
-                .child(disclosure.svg(p.tertiary).size(px(11.)).flex_shrink_0())
+                .child(disclosure)
                 .on_click(move |_, window, cx| {
                     emit(
                         &toggle_sink,
@@ -718,8 +966,13 @@ pub fn render(
         .copied()
         .filter(|s| s.machine.is_none())
         .collect();
+    let local_connecting = matches!(
+        props.connection,
+        ConnectionState::Connecting | ConnectionState::Reconnecting { .. }
+    );
     machine_buckets.push(MachineGroup {
         machine: None,
+        kind: MachineKind::Local,
         title: "This computer".into(),
         dot_color: if local_ready { p.success } else { p.warning },
         status_label: if local_ready {
@@ -728,40 +981,38 @@ pub fn render(
             "Connecting"
         },
         ready: local_ready,
+        connecting: local_connecting,
         spaces: local_spaces,
     });
 
     let mut seen_machines: BTreeMap<String, usize> = BTreeMap::new();
+    let mut sandbox_buckets: Vec<MachineGroup<'_>> = Vec::new();
     for m in &props.machines {
-        if m.temporary {
-            continue;
-        }
         let state = MachineState::parse(&m.state);
-        let ready = state.is_connected();
-        let (color, label) = if ready {
-            (p.success, "Connected")
-        } else if m.why.as_ref().is_some_and(|w| !w.is_empty())
-            || matches!(state, MachineState::Unreachable | MachineState::Blocked)
-        {
-            (p.warning, "Connection unavailable")
-        } else {
-            (p.secondary, "Connecting…")
-        };
+        let (color, label, ready, connecting) = machine_status_badge(state, m.why.as_deref(), &p);
         let spaces: Vec<&SpaceProjection> = filtered_spaces
             .iter()
             .copied()
             .filter(|s| s.machine.as_deref() == Some(m.name.as_str()))
             .collect();
         if query.is_empty() || !spaces.is_empty() || m.name.to_ascii_lowercase().contains(&query) {
-            seen_machines.insert(m.name.clone(), machine_buckets.len());
-            machine_buckets.push(MachineGroup {
+            let group = MachineGroup {
                 machine: Some(m.name.clone()),
+                kind: MachineKind::from_machine(m),
                 title: m.name.clone(),
                 dot_color: color,
                 status_label: label,
                 ready,
+                connecting,
                 spaces,
-            });
+            };
+            if m.temporary {
+                seen_machines.insert(m.name.clone(), usize::MAX);
+                sandbox_buckets.push(group);
+            } else {
+                seen_machines.insert(m.name.clone(), machine_buckets.len());
+                machine_buckets.push(group);
+            }
         }
     }
     for space in &filtered_spaces {
@@ -772,10 +1023,12 @@ pub fn render(
             seen_machines.insert(name.clone(), idx);
             machine_buckets.push(MachineGroup {
                 machine: Some(name.clone()),
+                kind: MachineKind::Ssh,
                 title: name.clone(),
                 dot_color: p.success,
                 status_label: "Connected",
                 ready: true,
+                connecting: false,
                 spaces: vec![space],
             });
         }
@@ -820,6 +1073,28 @@ pub fn render(
                 }
             }
         }
+        if !sandbox_buckets.is_empty() {
+            spaces_el = spaces_el.child(
+                div()
+                    .px(px(8.))
+                    .pt(px(6.))
+                    .pb(px(2.))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.tertiary)
+                    .child("Temporary sandboxes"),
+            );
+            for group in &sandbox_buckets {
+                let key = group.machine.clone().unwrap_or_default();
+                let collapsed = props.collapsed_machines.contains(&key) && query.is_empty();
+                spaces_el = spaces_el.child(machine_header(group, collapsed, props, sink));
+                if !collapsed {
+                    for space in &group.spaces {
+                        spaces_el = spaces_el.child(space_row(space, props, sink, cx, true));
+                    }
+                }
+            }
+        }
     } else if filtered_spaces.is_empty() {
         spaces_el = spaces_el.child(
             div()
@@ -835,19 +1110,14 @@ pub fn render(
         }
     }
 
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
     let live_agents: Vec<&AgentProjection> = props
         .projection
         .filtered_agents(props.agent_filter)
         .into_iter()
-        .filter(|a| {
-            a.is_live
-                && !is_plain_untracked_shell(a)
-                && matches_query(&[
-                    &a.agent_name,
-                    &a.title,
-                    a.space_name.as_deref().unwrap_or(""),
-                ])
-        })
+        .filter(|a| a.is_live && !is_plain_untracked_shell(a) && matches_agent_query(&query, a))
         .collect();
 
     let mut agent_list = div()
@@ -908,12 +1178,98 @@ pub fn render(
                     }),
             );
             for row in rows {
-                agent_list = agent_list.child(agent_row(row, true, props, sink, cx));
+                agent_list = agent_list.child(agent_row(row, true, now_ms, props, sink, cx));
             }
         }
     } else {
         for row in &live_agents {
-            agent_list = agent_list.child(agent_row(row, false, props, sink, cx));
+            agent_list = agent_list.child(agent_row(row, false, now_ms, props, sink, cx));
+        }
+    }
+
+    let total_finished = props.finished_terminals.len() as u64 + props.hidden_finished;
+    if total_finished > 0 {
+        let fin_toggle_sink = sink.clone();
+        agent_list = agent_list.child(
+            div()
+                .flex()
+                .items_center()
+                .h(px(24.))
+                .px(px(6.))
+                .mt(px(4.))
+                .gap(px(4.))
+                .child(
+                    div()
+                        .id("sidebar-finished-toggle")
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .flex_1()
+                        .min_w_0()
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(p.tertiary)
+                        .child(
+                            if props.finished_expanded {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            }
+                            .svg(p.tertiary)
+                            .size(px(11.)),
+                        )
+                        .child(if props.hidden_finished > 0 {
+                            format!("Finished ({total_finished})")
+                        } else {
+                            format!("Finished ({})", props.finished_terminals.len())
+                        })
+                        .on_click(move |_, window, cx| {
+                            emit(
+                                &fin_toggle_sink,
+                                UiAction::ToggleFinishedExpanded,
+                                window,
+                                cx,
+                            )
+                        }),
+                )
+                .when(!props.finished_terminals.is_empty(), |d| {
+                    let clear_sink = sink.clone();
+                    d.child(
+                        div()
+                            .id("sidebar-finished-clear-all")
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(gpui::Hsla::from(p.hover)))
+                            .text_size(px(10.5))
+                            .text_color(p.tertiary)
+                            .child("Clear all")
+                            .on_click(move |_, window, cx| {
+                                emit(
+                                    &clear_sink,
+                                    UiAction::RemoveAllFinishedTerminals,
+                                    window,
+                                    cx,
+                                )
+                            }),
+                    )
+                }),
+        );
+        if props.finished_expanded {
+            for row in &props.finished_terminals {
+                agent_list = agent_list.child(finished_terminal_row(row, props, sink));
+            }
+            if props.hidden_finished > 0 {
+                agent_list = agent_list.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .text_size(px(10.5))
+                        .text_color(p.tertiary)
+                        .child(format!("+{} older hidden", props.hidden_finished)),
+                );
+            }
         }
     }
 
@@ -1116,6 +1472,23 @@ pub fn render(
                             )
                         })
                         .child(div().flex_1())
+                        .child(
+                            icon_button(
+                                "sidebar-spawn-agent",
+                                Icon::Plus,
+                                "Spawn agent",
+                                false,
+                                UiAction::OpenDialog(DialogKind::SpawnAgent {
+                                    parent: None,
+                                    template: None,
+                                    machine: None,
+                                    cwd: String::new(),
+                                }),
+                                &props.theme,
+                                sink,
+                            )
+                            .size(px(22.)),
+                        )
                         .when(attention_count > 0, |d| {
                             d.child(
                                 div()
@@ -1220,7 +1593,7 @@ pub fn render_popover(props: &SidebarProps, sink: &UiCommandSink) -> AnyElement 
         ),
         (
             "Add SSH Machine…",
-            Icon::Globe,
+            Icon::Server,
             UiAction::OpenNewWorkspaceDialog { ssh: true },
         ),
         ("Command Palette", Icon::Search, UiAction::OpenPalette),
@@ -1280,7 +1653,12 @@ pub fn render_popover(props: &SidebarProps, sink: &UiCommandSink) -> AnyElement 
             cx.stop_propagation();
             emit(&dismiss_sink, UiAction::ToggleSidebarMenu, window, cx);
         })
-        .child(popover)
+        .child(crate::motion::enter_slide_bottom(
+            popover,
+            "sidebar-footer-popover-enter",
+            crate::motion::POPOVER_ENTER,
+            -6.0,
+        ))
         .into_any_element()
 }
 
@@ -1329,6 +1707,17 @@ mod tests {
             cwd: String::new(),
             is_live: true,
             unread,
+            parent: None,
+            depth: 0,
+            children_count: 0,
+            progress: None,
+            turn: 0,
+            status_ms: None,
+            first_message_error: None,
+            keep: false,
+            labels: BTreeMap::new(),
+            template: None,
+            records_count: 0,
         };
         let projection = AppProjection {
             active_space_id: Some("a".into()),
@@ -1368,6 +1757,17 @@ mod tests {
             cwd: String::new(),
             is_live: true,
             unread: false,
+            parent: None,
+            depth: 0,
+            children_count: 0,
+            progress: None,
+            turn: 0,
+            status_ms: None,
+            first_message_error: None,
+            keep: false,
+            labels: BTreeMap::new(),
+            template: None,
+            records_count: 0,
         };
         assert!(is_plain_untracked_shell(&mk("zsh", None)));
         assert!(!is_plain_untracked_shell(&mk(
@@ -1375,5 +1775,65 @@ mod tests {
             Some(ProgramState::Working)
         )));
         assert!(!is_plain_untracked_shell(&mk("claude-code", None)));
+    }
+
+    #[test]
+    fn label_query_filters_agents_by_key_value() {
+        let mut a = AgentProjection {
+            address: "t1".into(),
+            space_id: None,
+            space_name: None,
+            machine: None,
+            title: "reviewer".into(),
+            agent_name: "claude".into(),
+            program_state: None,
+            status_kind: None,
+            status_msg: String::new(),
+            cwd: String::new(),
+            is_live: true,
+            unread: false,
+            parent: None,
+            depth: 0,
+            children_count: 0,
+            progress: None,
+            turn: 0,
+            status_ms: None,
+            first_message_error: None,
+            keep: false,
+            labels: BTreeMap::from([("role".into(), "reviewer".into())]),
+            template: None,
+            records_count: 0,
+        };
+        assert!(matches_agent_query("role=review", &a));
+        assert!(matches_agent_query("role=", &a));
+        assert!(!matches_agent_query("role=author", &a));
+        assert!(matches_agent_query("claude", &a));
+        a.labels.clear();
+        assert!(!matches_agent_query("role=reviewer", &a));
+    }
+
+    #[test]
+    fn machine_kind_maps_transports_to_semantic_icons() {
+        assert_eq!(MachineKind::Local.icon(), Icon::Monitor);
+
+        let ssh = MachineInfo::new("10.36.30.35", "connected");
+        assert_eq!(MachineKind::from_machine(&ssh), MachineKind::Ssh);
+        assert_eq!(MachineKind::from_machine(&ssh).icon(), Icon::Server);
+
+        let mut via = MachineInfo::new("cage", "connected");
+        via.via = true;
+        assert_eq!(MachineKind::from_machine(&via), MachineKind::Via);
+        assert_eq!(MachineKind::from_machine(&via).icon(), Icon::Box);
+
+        let mut temp = MachineInfo::new("sandbox", "connected");
+        temp.temporary = true;
+        assert_eq!(MachineKind::from_machine(&temp), MachineKind::Via);
+        assert_eq!(MachineKind::from_machine(&temp).icon(), Icon::Box);
+
+        let mut net = MachineInfo::new("peer", "connected");
+        net.network = true;
+        net.via = true;
+        assert_eq!(MachineKind::from_machine(&net), MachineKind::Network);
+        assert_eq!(MachineKind::from_machine(&net).icon(), Icon::Network);
     }
 }

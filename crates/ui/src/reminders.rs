@@ -57,7 +57,38 @@ pub fn render(
             UiAction::DismissAllReminders,
             !props.items.is_empty(),
         ));
-    if props.items.is_empty() {
+    if !props.watchers.is_empty() {
+        drawer = drawer.child(
+            column()
+                .gap_1()
+                .child(muted(
+                    theme,
+                    format!("Active watchers · {}", props.watchers.len()),
+                ))
+                .children(props.watchers.iter().map(|w| {
+                    card(theme).child(
+                        row()
+                            .justify_between()
+                            .child(
+                                column()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(heading(w.address.clone()))
+                                    .child(muted(theme, w.label.clone())),
+                            )
+                            .child(button(
+                                format!("watcher-cancel-{}", w.id),
+                                "Cancel",
+                                theme,
+                                sink,
+                                UiAction::CancelWatcher(w.id.clone()),
+                                true,
+                            )),
+                    )
+                })),
+        );
+    }
+    if props.items.is_empty() && props.watchers.is_empty() {
         drawer = drawer.child(
             column()
                 .flex_1()
@@ -68,7 +99,7 @@ pub fn render(
                     "Attention and completion reminders will appear here.",
                 )),
         );
-    } else {
+    } else if !props.items.is_empty() {
         drawer = drawer.child(
             column()
                 .id("reminders-list")
@@ -120,7 +151,12 @@ pub fn render(
                 })),
         );
     }
-    drawer.into_any_element()
+    crate::motion::enter_fade(
+        drawer,
+        "reminders-drawer-enter",
+        crate::motion::DRAWER_ENTER,
+    )
+    .into_any_element()
 }
 #[cfg(test)]
 mod tests {

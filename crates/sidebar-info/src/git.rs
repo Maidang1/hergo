@@ -1,24 +1,53 @@
 //! Local, read-only Git inspection. A missing or detached branch stays empty.
 use std::path::Path;
 
-use crate::{Info, command::CommandRunner};
+use crate::{
+    Info,
+    command::{CommandRunner, MachineCommandRunner, local_machine_runner},
+};
 
 pub async fn collect_git(path: &str, run: &CommandRunner) -> Info {
+    collect_git_on(None, path, &local_machine_runner(run.clone())).await
+}
+
+fn is_valid_abs(path: &str, remote: bool) -> bool {
+    if path.is_empty() || path.contains('\0') {
+        return false;
+    }
+    if remote {
+        path.starts_with('/')
+            || (path.len() >= 3
+                && path.as_bytes()[0].is_ascii_alphabetic()
+                && path.as_bytes()[1] == b':'
+                && matches!(path.as_bytes()[2], b'/' | b'\\'))
+    } else {
+        Path::new(path).is_absolute()
+    }
+}
+
+pub async fn collect_git_on(machine: Option<&str>, path: &str, run: &MachineCommandRunner) -> Info {
     let mut info = Info {
         path: path.into(),
         remote: "none".into(),
         ..Info::default()
     };
-    if !Path::new(path).is_absolute() {
+    let is_remote = machine.is_some();
+    if !is_valid_abs(path, is_remote) {
         return info;
     }
-    if let Ok(out) = run("git", &["-C", path, "rev-parse", "--show-toplevel"]).await
-        && let Some(root) = single_line(&out.data).filter(|s| Path::new(s).is_absolute())
+    if let Ok(out) = run(
+        machine,
+        "git",
+        &["-C", path, "rev-parse", "--show-toplevel"],
+    )
+    .await
+        && let Some(root) = single_line(&out.data).filter(|s| is_valid_abs(s, is_remote))
     {
         info.repo_root = root.into();
         info.remote = "git".into();
     }
     if let Ok(out) = run(
+        machine,
         "git",
         &["-C", path, "symbolic-ref", "--quiet", "--short", "HEAD"],
     )
@@ -31,6 +60,7 @@ pub async fn collect_git(path: &str, run: &CommandRunner) -> Info {
     }
     if info.git_known
         && let Ok(out) = run(
+            machine,
             "git",
             &[
                 "-C",
@@ -53,7 +83,12 @@ pub async fn collect_git(path: &str, run: &CommandRunner) -> Info {
         }
     }
     if (info.git_known || !info.repo_root.is_empty())
-        && let Ok(out) = run("git", &["-C", path, "config", "--get", "remote.origin.url"]).await
+        && let Ok(out) = run(
+            machine,
+            "git",
+            &["-C", path, "config", "--get", "remote.origin.url"],
+        )
+        .await
         && let Some(url) = single_line(&out.data)
     {
         info.remote = remote_kind(url).into();

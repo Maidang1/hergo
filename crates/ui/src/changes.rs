@@ -373,15 +373,18 @@ pub fn render(
                     true,
                 )),
         );
+    let fade = |panel: gpui::Stateful<gpui::Div>| {
+        crate::motion::enter_fade(panel, "changes-panel-enter", crate::motion::DRAWER_ENTER)
+            .into_any_element()
+    };
     if let Some(repo) = props.repo_dir.as_ref().filter(|repo| !repo.is_empty()) {
-        panel = panel.child(muted(theme, repo.clone()).truncate());
+        let label = match props.repo_machine.as_deref() {
+            Some(machine) if !machine.is_empty() => format!("{machine} · {repo}"),
+            _ => repo.clone(),
+        };
+        panel = panel.child(muted(theme, label).truncate());
     } else {
-        return panel
-            .child(muted(
-                theme,
-                "Select a workspace with a local Git repository.",
-            ))
-            .into_any_element();
+        return fade(panel.child(muted(theme, "Select a workspace with a Git repository.")));
     }
     let history_rows = history(&props.commits).enumerate().map(|(index, commit)| {
         button(
@@ -430,34 +433,43 @@ pub fn render(
             ),
     );
     if props.loading {
-        panel = panel.child(muted(theme, "Loading changes…"));
+        panel = panel.child(crate::motion::loading_row(
+            theme.palette.secondary,
+            theme.palette.secondary,
+            "Loading changes…",
+        ));
     }
     if let Some(error) = &props.error {
-        return panel
-            .child(muted(theme, error.clone()).text_color(theme.palette.danger))
-            .child(button(
-                "changes-retry",
-                "Retry",
-                theme,
-                sink,
-                UiAction::RefreshChanges,
-                !props.loading,
-            ))
-            .into_any_element();
+        return fade(
+            panel
+                .child(muted(theme, error.clone()).text_color(theme.palette.danger))
+                .child(button(
+                    "changes-retry",
+                    "Retry",
+                    theme,
+                    sink,
+                    UiAction::RefreshChanges,
+                    !props.loading,
+                )),
+        );
     }
     if props.changes.files.is_empty() {
-        return panel
-            .child(muted(
+        return fade(if props.loading {
+            panel.child(crate::motion::loading_row(
+                theme.palette.secondary,
+                theme.palette.secondary,
+                "Reading repository…",
+            ))
+        } else {
+            panel.child(muted(
                 theme,
-                if props.loading {
-                    "Reading repository…"
-                } else if props.selected_commit.is_some() {
+                if props.selected_commit.is_some() {
                     "This commit has no file changes."
                 } else {
                     "Working tree is clean."
                 },
             ))
-            .into_any_element();
+        });
     }
     let files = column()
         .id("changes-files")
@@ -529,7 +541,19 @@ pub fn render(
                     .when(props.layout == Layout::Split, |el| {
                         el.bg(theme.palette.selected.to_rgba())
                     }),
-                ),
+                )
+                .child(button(
+                    "diff-edit-file",
+                    "Edit file…",
+                    theme,
+                    sink,
+                    UiAction::OpenFileEditor {
+                        machine: props.repo_machine.clone(),
+                        path: props.selected_file.clone().unwrap_or_default(),
+                        cwd: props.repo_dir.clone(),
+                    },
+                    props.selected_file.is_some(),
+                )),
         );
     let search = window.use_keyed_state("diff-search-state", cx, |_, _| SearchView::default());
     let results = search_results(
@@ -712,28 +736,32 @@ pub fn render(
             .text_size(px(12.));
             viewer = viewer.child(list);
         }
+    } else if props.loading {
+        viewer = viewer.child(crate::motion::loading_row(
+            theme.palette.secondary,
+            theme.palette.secondary,
+            "Loading diff…",
+        ));
     } else {
         viewer = viewer.child(muted(
             theme,
-            if props.loading {
-                "Loading diff…"
-            } else if props.selected_file.is_some() {
+            if props.selected_file.is_some() {
                 "Diff not loaded. Refresh to retry."
             } else {
                 "Select a file to inspect its changes."
             },
         ));
     }
-    panel
-        .child(
+    fade(
+        panel.child(
             row()
                 .flex_1()
                 .min_h_0()
                 .items_start()
                 .child(files)
                 .child(viewer),
-        )
-        .into_any_element()
+        ),
+    )
 }
 
 #[cfg(test)]

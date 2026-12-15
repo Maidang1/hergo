@@ -1,0 +1,1211 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Herdr UI · 全状态与 herdr-core 能力交互预览</title>
+<style>
+  :root, html[data-theme="dark"] {
+    --shell: #19191C;
+    --content: #121215;
+    --elevated: #222227;
+    --grouped: #161619;
+    --inset: rgba(255,255,255,0.06);
+    --text: rgba(255,255,255,0.88);
+    --secondary: rgba(255,255,255,0.65);
+    --tertiary: rgba(255,255,255,0.52);
+    --border: rgba(255,255,255,0.08);
+    --control-border: #8E8E95;
+    --selected: rgba(255,255,255,0.095);
+    --row-selected: rgba(255,255,255,0.08);
+    --hover: rgba(255,255,255,0.045);
+    --accent: #A6BAC8;
+    --working: #B8ACC6;
+    --idle: #B0B1AB;
+    --warning: #CEB58B;
+    --danger: #D1A399;
+    --success: #A8BCA5;
+    --shadow: 0 12px 32px rgba(0,0,0,0.45);
+  }
+  html[data-theme="light"] {
+    --shell: #F3F3F6;
+    --content: #FAFAFC;
+    --elevated: #FFFFFF;
+    --grouped: #EFEFF3;
+    --inset: rgba(0,0,0,0.04);
+    --text: rgba(0,0,0,0.87);
+    --secondary: rgba(0,0,0,0.66);
+    --tertiary: rgba(0,0,0,0.56);
+    --border: rgba(0,0,0,0.08);
+    --control-border: #76767D;
+    --selected: rgba(0,0,0,0.06);
+    --row-selected: rgba(0,0,0,0.06);
+    --hover: rgba(0,0,0,0.03);
+    --accent: #476276;
+    --working: #655570;
+    --idle: #5D5E5A;
+    --warning: #684F2F;
+    --danger: #825048;
+    --success: #486354;
+    --shadow: 0 10px 28px rgba(0,0,0,0.10);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--grouped);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  code, pre, .mono {
+    font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+  }
+  /* Sticky Top Navigation */
+  .topbar {
+    position: sticky; top: 0; z-index: 50;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    padding: 10px 18px;
+    background: var(--shell);
+    border-bottom: 1px solid var(--border);
+    backdrop-filter: blur(12px);
+  }
+  .brand-title { font-weight: 600; font-size: 14px; display: flex; align-items: center; gap: 8px; margin-right: 8px; }
+  .brand-badge {
+    font-size: 11px; padding: 2px 7px; border-radius: 999px;
+    background: var(--inset); color: var(--accent); border: 1px solid var(--border);
+  }
+  .nav-tabs { display: flex; flex-wrap: wrap; gap: 4px; flex: 1; }
+  .nav-tab {
+    border: 1px solid transparent; background: transparent; color: var(--secondary);
+    padding: 4px 10px; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 500;
+  }
+  .nav-tab:hover { background: var(--hover); color: var(--text); }
+  .nav-tab.active { background: var(--selected); color: var(--text); border-color: var(--border); }
+  .top-actions { display: flex; align-items: center; gap: 8px; }
+  .btn {
+    border: 1px solid var(--border); background: var(--elevated); color: var(--text);
+    padding: 4px 10px; border-radius: 6px; cursor: pointer; font-size: 12px;
+    display: inline-flex; align-items: center; gap: 5px; transition: background 0.12s;
+  }
+  .btn:hover { background: var(--hover); }
+  .btn.active { background: var(--selected); border-color: var(--accent); }
+  .btn.primary { border-color: var(--accent); color: var(--accent); }
+  .btn.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, transparent); }
+  .btn.warn { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 35%, transparent); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn.sm { padding: 2px 7px; font-size: 11px; border-radius: 5px; }
+  .icon-btn {
+    width: 24px; height: 24px; border: none; background: transparent; color: var(--secondary);
+    border-radius: 5px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; font-size: 12px;
+  }
+  .icon-btn:hover { background: var(--hover); color: var(--text); }
+
+  /* Layout */
+  .page { max-width: 1480px; margin: 0 auto; padding: 20px; display: flex; flex-direction: column; gap: 28px; }
+  .section { display: flex; flex-direction: column; gap: 14px; }
+  .section.hidden { display: none; }
+  .sec-head {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+    border-bottom: 1px solid var(--border); padding-bottom: 8px;
+  }
+  .sec-head h2 { margin: 0; font-size: 16px; font-weight: 600; }
+  .sec-sub { color: var(--secondary); font-size: 12px; }
+  .src-tag {
+    display: none; font-family: "SF Mono", monospace; font-size: 10.5px;
+    padding: 1px 6px; border-radius: 4px; background: var(--inset); color: var(--accent);
+    border: 1px solid var(--border);
+  }
+  body.show-src .src-tag { display: inline-block; }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; align-items: start; }
+  .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; align-items: start; }
+  .showcase-box {
+    background: var(--shell); border: 1px solid var(--border); border-radius: 10px;
+    overflow: hidden; box-shadow: var(--shadow);
+  }
+  .box-cap {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 12px; background: var(--grouped); border-bottom: 1px solid var(--border);
+    font-size: 12px; font-weight: 600; color: var(--secondary);
+  }
+  .card {
+    background: var(--elevated); border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .card-title { font-weight: 600; font-size: 13px; }
+  .muted { color: var(--secondary); font-size: 12px; }
+  .tertiary { color: var(--tertiary); font-size: 11px; }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .col { display: flex; flex-direction: column; gap: 8px; }
+  .kv { display: flex; justify-content: space-between; gap: 12px; font-size: 12px; padding: 2px 0; border-bottom: 1px solid var(--border); }
+  .kv:last-child { border-bottom: none; }
+  .kv .k { color: var(--secondary); }
+  .kv .v { color: var(--text); text-align: right; word-break: break-all; }
+
+  /* Status Dots & Marks */
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes pulse { 0%,100% { transform: scale(1); opacity: 0.35; } 50% { transform: scale(1.7); opacity: 0.08; } }
+  .spinner {
+    width: 12px; height: 12px; border-radius: 50%;
+    border: 1.7px solid color-mix(in srgb, var(--working) 30%, transparent);
+    border-top-color: var(--working); animation: spin 0.9s linear infinite; flex-shrink: 0;
+  }
+  .spinner.sec {
+    border-color: color-mix(in srgb, var(--secondary) 28%, transparent);
+    border-top-color: var(--secondary); width: 16px; height: 16px;
+  }
+  .mark-blocked { position: relative; width: 14px; height: 14px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .mark-blocked::before { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--warning); animation: pulse 1.8s ease-in-out infinite; }
+  .mark-blocked::after { content: ""; position: relative; width: 6px; height: 6px; border-radius: 50%; background: var(--warning); }
+  .mark-idle { width: 7px; height: 7px; border-radius: 50%; border: 1.4px solid var(--idle); flex-shrink: 0; }
+  .mark-done { width: 7px; height: 7px; border-radius: 50%; background: var(--success); flex-shrink: 0; }
+  .mark-err { color: var(--danger); font-size: 12px; font-weight: 700; flex-shrink: 0; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+  .dot.ok { background: var(--success); }
+  .dot.warn { background: var(--warning); }
+  .dot.err { background: var(--danger); }
+  .dot.sec { background: var(--secondary); }
+  .dot.acc { background: var(--accent); }
+  .dot.sm { width: 5px; height: 5px; }
+
+  /* Sidebar Replica */
+  .sidebar-sim {
+    width: 280px; background: var(--shell); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; height: 740px;
+  }
+  .sb-header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 10px; border-bottom: 1px solid var(--border); font-weight: 600; font-size: 12px; color: var(--secondary);
+  }
+  .sb-filter-bar { padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  .input, .textarea {
+    width: 100%; background: var(--content); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font-size: 12px;
+    outline: none; font-family: inherit;
+  }
+  .input:focus, .textarea:focus { border-color: var(--accent); }
+  .textarea { min-height: 76px; resize: vertical; line-height: 1.4; }
+  .sb-scroll { flex: 1; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+  .sb-machine-hdr {
+    display: flex; align-items: center; gap: 6px; padding: 4px 6px; border-radius: 6px;
+    cursor: pointer; font-size: 12px; color: var(--secondary);
+  }
+  .sb-machine-hdr:hover { background: var(--hover); }
+  .sb-space {
+    display: flex; align-items: center; gap: 7px; padding: 5px 8px 5px 24px;
+    border-radius: 6px; font-size: 12.5px; cursor: pointer;
+  }
+  .sb-space:hover { background: var(--hover); }
+  .sb-space.selected { background: var(--row-selected); font-weight: 500; }
+  .sb-sub { font-size: 11px; color: var(--tertiary); }
+  .sb-divider { border-top: 1px solid var(--border); padding: 6px; display: flex; flex-direction: column; gap: 4px; max-height: 360px; }
+  .agent-row {
+    display: flex; align-items: center; gap: 7px; padding: 5px 8px; border-radius: 6px; cursor: pointer;
+  }
+  .agent-row:hover { background: var(--hover); }
+  .agent-row.selected { background: var(--row-selected); }
+  .agent-row.d1 { padding-left: 20px; border-left: 1px solid var(--border); margin-left: 6px; }
+  .agent-row.d2 { padding-left: 32px; border-left: 1px solid var(--border); margin-left: 14px; }
+  .prog-track { flex: 1; height: 3px; border-radius: 999px; background: var(--border); overflow: hidden; }
+  .prog-fill { height: 100%; background: var(--accent); border-radius: 999px; }
+  .pill {
+    font-size: 10.5px; padding: 2px 7px; border-radius: 999px;
+    background: var(--elevated); border: 1px solid var(--border); color: var(--secondary);
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+  }
+  .pill.warn { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 40%, transparent); background: color-mix(in srgb, var(--warning) 10%, var(--elevated)); }
+  .pill.err { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, transparent); }
+  .pill.acc { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+  .fin-row {
+    display: flex; align-items: center; gap: 4px; padding: 3px 6px; border-radius: 6px;
+  }
+  .fin-row:hover { background: var(--hover); }
+
+  /* Panes Replica */
+  .pane-sim {
+    background: var(--content); border: 1px solid var(--border); border-radius: 8px;
+    overflow: hidden; display: flex; flex-direction: column; min-height: 220px; position: relative;
+  }
+  .pane-hdr {
+    height: 30px; display: flex; align-items: center; gap: 6px; padding: 0 8px;
+    background: color-mix(in srgb, var(--shell) 70%, transparent);
+    border-bottom: 1px solid var(--border); position: relative; font-size: 12px;
+  }
+  .pane-hdr.focused::before {
+    content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px; background: var(--accent);
+  }
+  .warn-banner {
+    display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 11.5px;
+    background: color-mix(in srgb, var(--warning) 12%, transparent);
+    border-bottom: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+  }
+  .pane-body {
+    flex: 1; padding: 10px 12px; position: relative; display: flex; flex-direction: column; justify-content: center;
+  }
+  .term-mock {
+    font-family: "SF Mono", Menlo, monospace; font-size: 11.5px; line-height: 1.5; color: var(--secondary);
+    white-space: pre-wrap; margin: 0; align-self: flex-start; width: 100%;
+  }
+  .floating-pills { position: absolute; top: 8px; right: 12px; display: flex; gap: 6px; }
+  .drop-overlay {
+    border: 1.5px dashed var(--accent); border-radius: 8px; padding: 14px;
+    background: color-mix(in srgb, var(--accent) 10%, var(--content));
+    text-align: center; display: flex; flex-direction: column; align-items: center; gap: 6px;
+  }
+
+  /* Alert boxes */
+  .alert {
+    padding: 8px 10px; border-radius: 6px; font-size: 12px;
+    border: 1px solid var(--border); background: var(--inset);
+  }
+  .alert.warn { border-color: color-mix(in srgb, var(--warning) 45%, transparent); color: var(--warning); background: color-mix(in srgb, var(--warning) 10%, transparent); }
+  .alert.danger { border-color: color-mix(in srgb, var(--danger) 50%, transparent); color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+  .alert.success { border-color: color-mix(in srgb, var(--success) 45%, transparent); color: var(--success); background: color-mix(in srgb, var(--success) 10%, transparent); }
+
+  /* Dialog Cards */
+  .dialog-card {
+    background: var(--elevated); border: 1px solid var(--border); border-radius: 10px;
+    padding: 16px; display: flex; flex-direction: column; gap: 10px; box-shadow: var(--shadow);
+  }
+  .dialog-title { font-size: 14px; font-weight: 600; margin: 0; }
+  .field-lbl { font-size: 11.5px; font-weight: 500; color: var(--secondary); margin-bottom: 3px; display: block; }
+  .dialog-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; padding-top: 8px; border-top: 1px solid var(--border); }
+
+  /* Menu & Palette */
+  .ctx-menu {
+    width: 240px; background: var(--elevated); border: 1px solid var(--border);
+    border-radius: 8px; padding: 4px; box-shadow: var(--shadow);
+  }
+  .ctx-item {
+    display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 5px;
+    font-size: 12.5px; cursor: pointer;
+  }
+  .ctx-item:hover, .ctx-item.sel { background: var(--selected); }
+  .ctx-item.new { color: var(--accent); }
+  .ctx-item.danger { color: var(--danger); }
+  .ctx-sep { height: 1px; background: var(--border); margin: 4px 0; }
+
+  .code-scroll {
+    max-height: 170px; overflow-y: auto; padding: 8px; border-radius: 6px;
+    background: var(--shell); border: 1px solid var(--border); font-family: "SF Mono", monospace;
+    font-size: 11.5px; white-space: pre-wrap; color: var(--text);
+  }
+  .diff-line { font-family: "SF Mono", monospace; font-size: 11.5px; padding: 1px 8px; white-space: pre; }
+  .diff-add { background: color-mix(in srgb, var(--success) 16%, transparent); color: var(--success); }
+  .diff-del { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
+  .diff-hunk { color: var(--accent); background: var(--inset); }
+
+  .toast-float {
+    background: var(--elevated); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 12px; display: flex; align-items: center; gap: 10px; box-shadow: var(--shadow);
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand-title">
+    <span>Herdr UI · 全状态展示</span>
+    <span class="brand-badge">herdr-core 0.1.23 全能力覆盖</span>
+  </div>
+  <nav class="nav-tabs" id="nav-tabs">
+    <button class="nav-tab active" data-tab="all">全部总览</button>
+    <button class="nav-tab" data-tab="sidebar">Sidebar 侧栏</button>
+    <button class="nav-tab" data-tab="panes">Panes 窗格</button>
+    <button class="nav-tab" data-tab="details">Details 详情</button>
+    <button class="nav-tab" data-tab="reminders">Reminders &amp; Watchers</button>
+    <button class="nav-tab" data-tab="changes">Changes &amp; Editor</button>
+    <button class="nav-tab" data-tab="settings">Settings 设置页</button>
+    <button class="nav-tab" data-tab="dialogs">Dialogs 弹窗 (14)</button>
+    <button class="nav-tab" data-tab="menus">Menus &amp; Palette</button>
+  </nav>
+  <div class="top-actions">
+    <button class="btn" id="btn-src">显示源码位置</button>
+    <button class="btn primary" id="btn-theme">切换到浅色模式</button>
+  </div>
+</header>
+
+<main class="page">
+
+  <!-- SECTION 1: SIDEBAR -->
+  <section class="section" data-section="sidebar">
+    <div class="sec-head">
+      <h2>1. Sidebar 侧栏（机器全状态 / 父子缩进树 / 标签筛选 / Finished 列表）</h2>
+      <span class="src-tag">crates/ui/src/sidebar.rs · crates/workspace/src/projection.rs</span>
+    </div>
+    <div class="grid-2">
+      <div class="showcase-box" style="display:flex; overflow-x:auto;">
+        <div class="sidebar-sim">
+          <div class="sb-header">
+            <span>Workspaces</span>
+            <div class="row" style="gap:2px;">
+              <button class="icon-btn" title="筛选 / key=value 标签">⌕</button>
+              <button class="icon-btn" title="新建工作区">+</button>
+            </div>
+          </div>
+          <div class="sb-filter-bar">
+            <input class="input" id="sb-filter" placeholder="过滤空间或输入 label：如 role=reviewer" />
+          </div>
+          <div class="sb-scroll" id="sb-machines-list">
+            <div class="sb-machine-hdr"><span class="dot ok"></span><span>🖥 This computer</span><span style="flex:1"></span><span class="tertiary">⌄</span></div>
+            <div class="sb-space selected"><span class="dot warn"></span><span style="flex:1">herdr-ui</span><span class="sb-sub">🌐 :4317 +2</span></div>
+            <div class="sb-space"><span class="dot ok"></span><span style="flex:1">api-gateway</span><span class="sb-sub">main</span></div>
+
+            <div class="sb-machine-hdr"><span class="dot acc"></span><span>⛓ dev-mesh-01</span><span class="tertiary">Inbound only</span></div>
+            <div class="sb-machine-hdr"><span class="dot warn"></span><span>🖧 prod-runner</span><span class="tertiary">Needs update</span></div>
+            <div class="sb-machine-hdr"><span class="dot sec"></span><span>🖧 staging-vm</span><span class="tertiary">Connecting…</span></div>
+            <div class="sb-machine-hdr"><span class="dot warn"></span><span>⛓ laptop-peer</span><span class="tertiary">Needs login</span></div>
+            <div class="sb-machine-hdr"><span class="dot err"></span><span>⛓ revoked-node</span><span class="tertiary">Blocked</span></div>
+            <div class="sb-machine-hdr"><span class="dot warn"></span><span>🖧 10.36.30.35</span><span class="tertiary">Unreachable</span></div>
+
+            <div class="tertiary" style="padding:8px 6px 2px; font-weight:600;">Temporary sandboxes</div>
+            <div class="sb-machine-hdr"><span class="dot ok"></span><span>📦 ephem-sandbox-4a</span><span class="tertiary">Connected</span></div>
+            <div class="sb-space"><span class="dot sec"></span><span style="flex:1">pr-test-sandbox</span><span class="sb-sub">feat/ci</span></div>
+          </div>
+
+          <div class="sb-divider">
+            <div class="row-between" style="padding:0 4px;">
+              <div class="row" style="gap:5px;">
+                <strong style="font-size:11px; color:var(--secondary);">Agents</strong>
+                <span class="tertiary" id="sb-agent-count">5</span>
+              </div>
+              <div class="row" style="gap:4px;">
+                <button class="icon-btn" title="Spawn agent">+</button>
+                <span class="pill warn" style="padding:1px 6px; font-size:10.5px;">2 waiting</span>
+                <button class="icon-btn" id="sb-group-btn" style="width:auto; padding:0 5px; font-size:11px;">Grouped ⌄</button>
+              </div>
+            </div>
+            <div class="sb-scroll" style="padding:0;" id="sb-agents-container"></div>
+
+            <!-- Collapsible Finished Section -->
+            <div class="row-between" style="padding:4px 4px 0;">
+              <button class="icon-btn" id="fin-toggle" style="width:auto; gap:4px; padding:2px 4px; font-size:11px; color:var(--tertiary);">
+                <span id="fin-arrow">⌄</span> <span>Finished (12)</span>
+              </button>
+              <button class="btn sm" style="border:none; background:transparent; color:var(--tertiary);">Clear all</button>
+            </div>
+            <div id="fin-list" style="display:flex; flex-direction:column; gap:2px;">
+              <div class="fin-row">
+                <div style="flex:1; min-width:0;">
+                  <div style="font-size:12px; color:var(--secondary); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">cargo clippy (t4)</div>
+                  <div class="tertiary">exit 0</div>
+                </div>
+                <button class="icon-btn" title="View output">📄</button>
+                <button class="icon-btn" title="Restart">↻</button>
+                <button class="icon-btn" title="Remove">🗑</button>
+              </div>
+              <div class="fin-row">
+                <div style="flex:1; min-width:0;">
+                  <div style="font-size:12px; color:var(--secondary); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">migration-worker</div>
+                  <div class="tertiary">build-box · sig 15</div>
+                </div>
+                <button class="icon-btn" title="View output">📄</button>
+                <button class="icon-btn" title="Restart">↻</button>
+                <button class="icon-btn" title="Remove">🗑</button>
+              </div>
+              <div class="fin-row">
+                <div style="flex:1; min-width:0;">
+                  <div style="font-size:12px; color:var(--secondary); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">db-seed</div>
+                  <div class="tertiary">killed</div>
+                </div>
+                <button class="icon-btn" title="View output">📄</button>
+                <button class="icon-btn" title="Restart">↻</button>
+                <button class="icon-btn" title="Remove">🗑</button>
+              </div>
+              <div class="tertiary" style="padding:2px 6px;">+9 older hidden</div>
+            </div>
+          </div>
+        </div>
+
+        <div style="flex:1; padding:16px; display:flex; flex-direction:column; gap:12px; min-width:260px;">
+          <div class="card">
+            <div class="card-title">侧栏新增视觉细节说明（已移除 #turn 角标）</div>
+            <div class="kv"><span class="k">父子缩进树</span><span class="v">depth 每层缩进 12px（最多 4 层）+ 左侧竖线</span></div>
+            <div class="kv"><span class="k">状态图标语义</span><span class="v">Working 旋转 · Blocked 光晕脉冲 · Done 绿点 · Error 三角叹号 · Idle 空心圈</span></div>
+            <div class="kv"><span class="k">附加信号</span><span class="v">keep 蓝色标记、first_message_error 红点、unread 黄点、status_ms 耗时、进度条</span></div>
+            <div class="kv"><span class="k">标签过滤</span><span class="v">试试左侧输入框输入 <code class="mono">role=reviewer</code></span></div>
+            <div class="kv"><span class="k">MachineState</span><span class="v">7 种连接态全部映射；temporary 沙箱独立分组不丢失</span></div>
+            <div class="kv"><span class="k">Finished 列表</span><span class="v">terminal.list(all: true) 拉取并支持展开/读输出/重启/批量清理</span></div>
+          </div>
+          <div class="toast-float">
+            <div class="mark-blocked"></div>
+            <div style="flex:1;"><div style="font-weight:600; font-size:12px;">Watcher · reviewer</div><div class="muted">output /DONE|READY/ 命中，等待结束</div></div>
+            <button class="btn sm">Jump</button>
+            <button class="btn sm">Dismiss</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 2: PANES -->
+  <section class="section" data-section="panes">
+    <div class="sec-head">
+      <h2>2. Panes 窗格全状态（Observer / 尺寸跟随 / Prompt 失败 / Keep 恢复 / 退出尾部输出 / 文件拖拽）</h2>
+      <span class="src-tag">crates/ui/src/panes.rs · crates/terminal-view/src/view.rs</span>
+    </div>
+    <div class="grid-3">
+      <div class="pane-sim">
+        <div class="box-cap"><span>① 单窗格正常态（零多余角标）</span><span class="src-tag">single_pane</span></div>
+        <div class="pane-body">
+          <pre class="term-mock">~/codes/herdr-ui on main
+$ cargo check --workspace
+   Compiling herdr-ui v0.1.0
+    Finished dev target(s) in 3.21s</pre>
+        </div>
+      </div>
+
+      <div class="pane-sim">
+        <div class="box-cap"><span>② 单窗格 · Observer 只读观察者模式</span><span class="src-tag">observing=true</span></div>
+        <div class="pane-body">
+          <div class="floating-pills">
+            <span class="pill warn" title="点击退出观察者模式">Observing</span>
+          </div>
+          <pre class="term-mock">[read-only observe] 键盘/鼠标输入已拦截，不抢占窗口尺寸控制
+Agent: Running integration tests... 14/20</pre>
+        </div>
+      </div>
+
+      <div class="pane-sim">
+        <div class="box-cap"><span>③ 分屏 · 尺寸被动跟随 &amp; 进度条</span><span class="src-tag">leads_size=false</span></div>
+        <div class="pane-hdr focused">
+          <span>⚛</span><strong style="flex:1">codex</strong>
+          <span class="pill">Following 120×38</span>
+          <span class="pill" style="gap:5px;"><span class="prog-track" style="width:28px;"><span class="prog-fill" style="width:72%;"></span></span>72%</span>
+          <button class="icon-btn">⫿</button><button class="icon-btn">⬓</button><button class="icon-btn">⛶</button><button class="icon-btn">×</button>
+        </div>
+        <div class="pane-body">
+          <pre class="term-mock">点击 "Following 120×38" 胶囊 -> ClaimSizeControl，夺回主尺寸控制权</pre>
+        </div>
+      </div>
+
+      <div class="pane-sim">
+        <div class="box-cap"><span>④ 模板首条提示词投递失败警告条</span><span class="src-tag">first_message.sent=false</span></div>
+        <div class="pane-hdr">
+          <span>✦</span><strong style="flex:1">claude</strong>
+          <button class="icon-btn">×</button>
+        </div>
+        <div class="warn-banner">
+          <span style="color:var(--warning); font-weight:700;">⚠</span>
+          <span style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">Initial prompt not delivered: trust dialog blocked startup</span>
+          <button class="btn sm">Send keys…</button>
+          <button class="btn sm">Copy error</button>
+        </div>
+        <div class="pane-body">
+          <pre class="term-mock">Do you trust the files in this folder?
+❯ 1. Yes, I trust this folder
+  2. No, exit</pre>
+        </div>
+      </div>
+
+      <div class="pane-sim">
+        <div class="box-cap"><span>⑤ Keep 终端断开原地恢复中</span><span class="src-tag">EventKind::Lost + keep</span></div>
+        <div class="pane-body" style="align-items:center; text-align:center; gap:8px;">
+          <div class="spinner sec"></div>
+          <div style="font-size:12px; color:var(--secondary);">Recovering kept terminal…</div>
+          <div class="tertiary">holder_lost · reconnecting stream with resumed=true</div>
+        </div>
+      </div>
+
+      <div class="pane-sim">
+        <div class="box-cap"><span>⑥ 已退出终端 + 内联尾部输出与操作栏</span><span class="src-tag">!is_live + terminal.read</span></div>
+        <div class="pane-body" style="align-items:center; gap:8px;">
+          <div style="font-weight:600; font-size:12.5px;">Exited with status 1</div>
+          <div class="code-scroll" style="width:100%; max-height:84px;">error[E0308]: mismatched types
+  --&gt; crates/ui/src/window.rs:470:58
+aborting due to previous error</div>
+          <div class="row">
+            <button class="btn sm">Copy output</button>
+            <button class="btn sm">View full</button>
+            <button class="icon-btn" title="Restart">↻</button>
+            <button class="icon-btn" title="Remove">🗑</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="pane-sim">
+        <div class="box-cap"><span>⑦ 外部文件拖拽上传 (terminal.put)</span><span class="src-tag">ExternalPaths on_drop</span></div>
+        <div class="pane-body">
+          <div class="drop-overlay">
+            <div style="font-size:18px;">📎</div>
+            <div style="font-weight:600;">Drop file to upload via terminal.put</div>
+            <div class="muted">自动校验：拒绝目录 / 空文件 / &gt;8 MiB，写入远端暂存并粘贴路径</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="pane-sim">
+        <div class="box-cap"><span>⑧ 正在 Attach 终端</span><span class="src-tag">is_live &amp;&amp; terminal=None</span></div>
+        <div class="pane-body" style="align-items:center; gap:8px;">
+          <div class="spinner sec"></div>
+          <div class="muted">Attaching terminal…</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 3: DETAILS -->
+  <section class="section" data-section="details">
+    <div class="sec-head">
+      <h2>3. Details 详情审查抽屉（元数据 / FirstMessage / 父子层次 / Labels / Watchers）</h2>
+      <span class="src-tag">crates/ui/src/details.rs</span>
+    </div>
+    <div class="grid-2">
+      <div class="showcase-box" style="max-width:410px; padding:14px; background:var(--content); display:flex; flex-direction:column; gap:10px;">
+        <div class="row-between">
+          <strong>Details</strong>
+          <div class="row"><button class="btn sm">Refresh</button><button class="btn sm">Close</button></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Terminal</div>
+          <div class="kv"><span class="k">Title</span><span class="v">antigravity</span></div>
+          <div class="kv"><span class="k">Address</span><span class="v mono">build-box/t12</span></div>
+          <div class="kv"><span class="k">Machine</span><span class="v">build-box</span></div>
+          <div class="kv"><span class="k">PID</span><span class="v">41298</span></div>
+          <div class="kv"><span class="k">State</span><span class="v">live</span></div>
+          <div class="kv"><span class="k">Working directory</span><span class="v mono">/srv/app/crates/ui</span></div>
+          <div class="kv"><span class="k">Template</span><span class="v">reviewer</span></div>
+          <div class="kv"><span class="k">Turn</span><span class="v">20</span></div>
+          <div class="kv"><span class="k">Auto-remove / Die w/ parent</span><span class="v">No / Yes</span></div>
+          <div class="kv"><span class="k">Submit key / Stop key</span><span class="v">enter / esc</span></div>
+          <div class="kv"><span class="k">Paste gap</span><span class="v">25 ms</span></div>
+          <div class="kv"><span class="k">Keep after loss</span><span class="v">Yes</span></div>
+          <div class="row-between" style="padding-top:4px;">
+            <span class="muted">Parent: t1</span>
+            <button class="btn sm">Jump</button>
+          </div>
+        </div>
+
+        <div class="card" style="border-color:var(--warning);">
+          <div class="card-title" style="color:var(--warning);">Initial prompt not sent</div>
+          <div class="kv"><span class="k">Reason</span><span class="v">program blocked on prompt</span></div>
+          <div class="kv"><span class="k">Started</span><span class="v">Yes</span></div>
+          <div class="kv"><span class="k">Turn</span><span class="v">1</span></div>
+          <div class="row"><button class="btn sm">Send keys…</button><button class="btn sm">Send message…</button></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Agent hierarchy</div>
+          <div class="row-between"><span class="muted">unit-tester (build-box/t15)</span><button class="btn sm">Select</button></div>
+          <div class="row-between"><span class="muted">diff-auditor (build-box/t16)</span><button class="btn sm">Select</button></div>
+          <button class="btn sm primary">Spawn child agent…</button>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Labels</div>
+          <div class="row-between"><span class="k">role</span><div class="row"><span class="v">reviewer</span><button class="btn sm">×</button></div></div>
+          <div class="row-between"><span class="k">scope</span><div class="row"><span class="v">core-client</span><button class="btn sm">×</button></div></div>
+          <button class="btn sm">+ Add label…</button>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Watchers</div>
+          <div class="row-between"><span class="muted">output /DONE|READY/</span><button class="btn sm danger">Cancel</button></div>
+          <button class="btn sm">+ Watch output / stop…</button>
+        </div>
+
+        <div class="row">
+          <button class="btn sm">Send / Keys…</button>
+          <button class="btn sm">View output…</button>
+          <button class="btn sm">Interrupt</button>
+          <button class="btn sm">Stop keeping</button>
+          <button class="btn sm danger">Kill</button>
+          <button class="btn sm">Restart</button>
+          <button class="btn sm">Copy details</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 4: REMINDERS & WATCHERS -->
+  <section class="section" data-section="reminders">
+    <div class="sec-head">
+      <h2>4. Reminders &amp; Active Watchers 抽屉</h2>
+      <span class="src-tag">crates/ui/src/reminders.rs · crates/ui/src/watchers.rs</span>
+    </div>
+    <div class="grid-2">
+      <div class="showcase-box" style="padding:14px; background:var(--content); display:flex; flex-direction:column; gap:10px;">
+        <div class="row-between"><strong>Reminders · 3</strong><div class="row"><button class="btn sm">Dismiss all</button><button class="btn sm">Close</button></div></div>
+        <div class="muted" style="font-size:11.5px;">Active watchers · 2</div>
+        <div class="card">
+          <div class="row-between">
+            <div><div class="card-title">build-box/t12</div><div class="muted">output /DONE|READY/ (timeout 120s)</div></div>
+            <button class="btn sm danger">Cancel</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="row-between">
+            <div><div class="card-title">t1</div><div class="muted">children=all</div></div>
+            <button class="btn sm danger">Cancel</button>
+          </div>
+        </div>
+        <div class="card" style="border-color:var(--accent);">
+          <div class="row-between"><span style="color:var(--warning); font-size:11.5px; font-weight:600;">Needs attention</span><span class="tertiary">Unread</span></div>
+          <div class="card-title">claude · confirmation needed</div>
+          <div class="muted">Proceed with database migration?</div>
+          <div class="row"><button class="btn sm">Jump to terminal</button><button class="btn sm">Dismiss</button></div>
+        </div>
+        <div class="card">
+          <div class="row-between"><span style="color:var(--success); font-size:11.5px; font-weight:600;">Done</span></div>
+          <div class="card-title">Watcher · t7</div>
+          <div class="muted">status (output /DONE|READY/)</div>
+          <div class="row"><button class="btn sm">Jump to terminal</button><button class="btn sm">Dismiss</button></div>
+        </div>
+      </div>
+
+      <div class="showcase-box" style="padding:14px; background:var(--content); display:flex; flex-direction:column; gap:10px; min-height:280px;">
+        <div class="row-between"><strong>Reminders · 0（空状态）</strong><button class="btn sm">Close</button></div>
+        <div style="flex:1; display:flex; flex-direction:column; justify-content:center; align-items:center; text-align:center; gap:6px;">
+          <div class="card-title">All caught up</div>
+          <div class="muted">Attention and completion reminders will appear here.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 5: CHANGES & FILE EDITOR -->
+  <section class="section" data-section="changes">
+    <div class="sec-head">
+      <h2>5. Changes 远端 Git Diff + 在线文件编辑器入口</h2>
+      <span class="src-tag">crates/ui/src/changes.rs · crates/ui/src/remote.rs</span>
+    </div>
+    <div class="showcase-box" style="padding:14px; background:var(--content); display:flex; flex-direction:column; gap:10px;">
+      <div class="row-between">
+        <div>
+          <strong>Changes</strong>
+          <div class="muted mono">build-box · /srv/app</div>
+        </div>
+        <div class="row"><button class="btn sm">Refresh</button><button class="btn sm">Close</button></div>
+      </div>
+      <div style="display:flex; gap:12px; flex-wrap:wrap;">
+        <div style="width:220px; display:flex; flex-direction:column; gap:4px;">
+          <div class="btn active" style="justify-content:space-between;"><span>M  crates/core/client.rs</span><span class="tertiary">+42 −5</span></div>
+          <div class="btn" style="justify-content:space-between;"><span>?  docs/notes.md</span><span class="tertiary">+18 −0</span></div>
+        </div>
+        <div style="flex:1; min-width:300px; display:flex; flex-direction:column; gap:8px;">
+          <div class="row">
+            <button class="btn sm active">Unified</button>
+            <button class="btn sm">Split</button>
+            <button class="btn sm primary">Edit file…</button>
+            <input class="input" style="max-width:220px;" value="machine_exec" />
+            <span class="muted">1 / 2 matches</span>
+          </div>
+          <div style="border:1px solid var(--border); border-radius:6px; overflow:hidden; background:var(--shell);">
+            <div class="diff-line diff-hunk">@@ -812,4 +812,6 @@ impl CoreClient</div>
+            <div class="diff-line diff-del">-    pub async fn machine_exec_old(&amp;self) {}</div>
+            <div class="diff-line diff-add">+    pub async fn machine_exec_params(&amp;self, params: &amp;ExecParams) -&gt; Result&lt;ExecResult, ClientError&gt;</div>
+            <div class="diff-line diff-add">+    // Decodes base64 stdout/stderr and supports env/input/timeout</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 6: SETTINGS -->
+  <section class="section" data-section="settings">
+    <div class="sec-head">
+      <h2>6. Settings 设置页（Core Runtime / Templates / Machines &amp; Iroh Network）</h2>
+      <span class="src-tag">crates/ui/src/settings/{core_runtime,templates,machines}.rs</span>
+    </div>
+    <div class="grid-3">
+      <!-- Core Runtime -->
+      <div class="card">
+        <div class="row-between"><div class="card-title">Core connected</div><span class="src-tag">core_runtime.rs</span></div>
+        <div class="kv"><span class="k">Core identity</span><span class="v">dyh5h9hpxm (89365590…)</span></div>
+        <div class="kv"><span class="k">Version · PID</span><span class="v">0.1.23 · 55332</span></div>
+        <div class="kv"><span class="k">Login session</span><span class="v">100027 · 501 · GUI</span></div>
+        <div class="kv"><span class="k">Installed by</span><span class="v">homebrew</span></div>
+        <div class="kv"><span class="k">Resources</span><span class="v">4 live · 12 finished · 3 machines</span></div>
+        <div class="kv"><span class="k">Active holders</span><span class="v">pid 55340 (main)</span></div>
+        <div class="alert warn">
+          <div>Warning: systemd linger disabled (core stops after logout).</div>
+          <div class="row-between" style="margin-top:4px;">
+            <code class="mono" style="font-size:11px;">sudo loginctl enable-linger -- alice</code>
+            <button class="btn sm">Copy command</button>
+          </div>
+        </div>
+        <div class="row">
+          <button class="btn sm">Refresh</button>
+          <button class="btn sm">Reconnect</button>
+          <button class="btn sm">Restart core</button>
+          <button class="btn sm primary">Restart (fresh env)</button>
+          <button class="btn sm" id="upd-core-btn">Update core</button>
+          <button class="btn sm primary">Inspect API schema</button>
+          <button class="btn sm danger">Stop core</button>
+        </div>
+        <div style="border-top:1px solid var(--border); padding-top:8px; display:flex; flex-direction:column; gap:6px;">
+          <div class="card-title">Session target &amp; config.toml</div>
+          <input class="input" value="default" placeholder="Session name" />
+          <input class="input" placeholder="Socket override (optional)" />
+          <div class="row"><button class="btn sm">Switch session</button></div>
+          <input class="input" value="/bin/zsh -l" placeholder="Default shell command" />
+          <div class="row">
+            <button class="btn sm">Restore screen: On</button>
+            <button class="btn sm">Notes: On</button>
+            <button class="btn sm primary">Save core config</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Templates -->
+      <div class="card">
+        <div class="row-between">
+          <div class="card-title">hc templates &amp; Layouts</div>
+          <div class="row"><button class="btn sm primary">+ New template…</button><button class="btn sm">Refresh</button></div>
+        </div>
+        <div class="card" style="background:var(--grouped);">
+          <div class="card-title">reviewer</div>
+          <div class="muted">Adversarial code reviewer with diff context</div>
+          <div class="mono tertiary">claude --dangerously-skip-permissions</div>
+          <div class="row">
+            <button class="btn sm">Launch in workspace</button>
+            <button class="btn sm primary">Launch with task…</button>
+            <button class="btn sm">New workspace</button>
+            <button class="btn sm">Edit…</button>
+            <button class="btn sm danger">Delete</button>
+          </div>
+        </div>
+        <div class="card" style="background:var(--grouped);">
+          <div class="card-title">broken-tpl</div>
+          <div class="muted" style="color:var(--danger);">Missing executable in PATH</div>
+          <div class="row">
+            <button class="btn sm" disabled>Launch in workspace</button>
+            <button class="btn sm">Edit…</button>
+            <button class="btn sm danger">Delete</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Machines & Network -->
+      <div class="card">
+        <div class="row-between">
+          <div class="card-title">Machines &amp; Iroh network</div>
+          <div class="row">
+            <select id="net-state-select" class="input" style="width:auto; padding:3px 6px;">
+              <option value="connected">Network: 已加入并正常</option>
+              <option value="danger">Network: Equivocated + 同步报错</option>
+              <option value="unsupported">Network: 当前 hc 构建不支持</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="card" style="background:var(--grouped);">
+          <div class="row-between"><div class="card-title">build-box</div><span class="tertiary">SSH · dev@build · needs_update</span></div>
+          <div class="alert warn" style="font-size:11px;">
+            <div>Remote linger disabled · <code class="mono">sudo loginctl enable-linger -- dev</code></div>
+          </div>
+          <div class="tertiary" style="color:var(--warning);">Shadows network member: build-box-net</div>
+          <div class="row">
+            <button class="btn sm">Reconnect</button>
+            <button class="btn sm">Pull layout</button>
+            <button class="btn sm">Push layout</button>
+            <button class="btn sm warn">Update core</button>
+            <button class="btn sm">Remove SSH only</button>
+            <button class="btn sm danger">Remove</button>
+          </div>
+        </div>
+
+        <div class="card" style="background:var(--grouped);">
+          <div class="row-between"><div class="card-title">gpu-rig</div><span class="tertiary">Iroh · needs_login · offline 14m</span></div>
+          <div class="row">
+            <button class="btn sm primary">Login…</button>
+            <button class="btn sm">Connect</button>
+            <button class="btn sm danger">Remove</button>
+          </div>
+        </div>
+
+        <div id="net-card-container"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 7: DIALOGS -->
+  <section class="section" data-section="dialogs">
+    <div class="sec-head">
+      <h2>7. Dialogs 全弹窗画廊（共 14 个新/增强弹窗状态，全部可点按切换）</h2>
+      <span class="src-tag">crates/ui/src/dialogs.rs</span>
+    </div>
+    <div class="grid-3">
+      <!-- 1. SpawnAgent -->
+      <div class="dialog-card">
+        <div class="row-between"><h3 class="dialog-title">Spawn agent / terminal</h3><span class="src-tag">SpawnAgent</span></div>
+        <div class="muted">Spawning child of build-box/t12</div>
+        <div><label class="field-lbl">Agent name (optional)</label><input class="input" value="security-reviewer" /></div>
+        <div><label class="field-lbl">Working directory</label><input class="input" value="/srv/app" /></div>
+        <div><label class="field-lbl">Command or initial message</label><input class="input" value="Audit auth middleware" /></div>
+        <div><label class="field-lbl">hc template · Machine</label><div class="row"><input class="input" style="flex:1" value="reviewer" /><input class="input" style="flex:1" value="build-box" /></div></div>
+        <div><label class="field-lbl">Env (K=V) · Labels (k=v)</label><div class="row"><input class="input" style="flex:1" value="RUST_LOG=debug" /><input class="input" style="flex:1" value="role=reviewer" /></div></div>
+        <div class="row">
+          <button class="btn sm active">Keep: On</button><button class="btn sm">--rm: Off</button>
+          <button class="btn sm">Outlive parent: Off</button><button class="btn sm">Mute: Off</button>
+        </div>
+        <div class="dialog-foot"><button class="btn sm">Cancel · Esc</button><button class="btn sm primary">Spawn</button></div>
+      </div>
+
+      <!-- 2. SendToTerminal -->
+      <div class="dialog-card">
+        <div class="row-between"><h3 class="dialog-title">Send message or keys</h3><span class="src-tag">SendToTerminal</span></div>
+        <div class="muted">Target terminal: claude</div>
+        <div class="alert warn">Program is currently blocked — consider sending keys (e.g. ctrl+c or enter) or enabling force.</div>
+        <button class="btn sm" id="send-mode-btn">Send key sequence instead of text: Off</button>
+        <div id="send-mode-msg">
+          <label class="field-lbl">Message text</label>
+          <textarea class="textarea">Please summarize the diff and run cargo test.</textarea>
+          <div style="margin-top:6px;"><label class="field-lbl">Require status word (optional)</label><input class="input" value="idle" /></div>
+          <div class="row" style="margin-top:6px;"><button class="btn sm active">Force send: On</button><button class="btn sm">Wait for completion: Off</button></div>
+        </div>
+        <div id="send-mode-keys" style="display:none;">
+          <label class="field-lbl">Keys (space-separated)</label>
+          <input class="input mono" value="ctrl+c enter" />
+        </div>
+        <div class="dialog-foot"><button class="btn sm">Cancel · Esc</button><button class="btn sm primary">Send</button></div>
+      </div>
+
+      <!-- 3. WatchTerminal -->
+      <div class="dialog-card">
+        <div class="row-between"><h3 class="dialog-title">Watch terminal</h3><span class="src-tag">WatchTerminal</span></div>
+        <div class="muted">Target terminal: build-box/t12</div>
+        <div><label class="field-lbl">Output regex (optional)</label><input class="input mono" value="DONE|ALL_TESTS_PASSED" /></div>
+        <div><label class="field-lbl">Children policy (optional)</label><input class="input" value="all" /></div>
+        <div><label class="field-lbl">Timeout in seconds (optional)</label><input class="input" value="120" /></div>
+        <div class="dialog-foot"><button class="btn sm">Cancel · Esc</button><button class="btn sm primary">Start watcher</button></div>
+      </div>
+
+      <!-- 4. EditLabels & 5. EditHcTemplate -->
+      <div class="dialog-card">
+        <div class="row-between"><h3 class="dialog-title">Edit terminal label / Edit hc template</h3><span class="src-tag">EditLabels · EditHcTemplate</span></div>
+        <div class="muted">Terminal: t7 · leave value empty to remove key</div>
+        <div class="row"><input class="input" style="flex:1" value="role" /><input class="input" style="flex:1" value="reviewer" /></div>
+        <div style="border-top:1px solid var(--border); padding-top:8px;">
+          <label class="field-lbl">hc template (~/.config/herdr-core/templates/reviewer.md)</label>
+          <div class="row"><input class="input" style="flex:1" value="reviewer" /><input class="input" style="flex:1" value="claude" /></div>
+          <textarea class="textarea" style="margin-top:6px;">Review recent git changes for correctness and edge cases.</textarea>
+        </div>
+        <div class="dialog-foot"><button class="btn sm">Cancel</button><button class="btn sm primary">Save template</button></div>
+      </div>
+
+      <!-- 6. TerminalOutput -->
+      <div class="dialog-card">
+        <div class="row-between"><h3 class="dialog-title">Terminal output</h3><button class="btn sm" id="term-out-toggle">切换 Complete / Partial</button></div>
+        <div class="muted" id="term-out-status">Complete history for build-box/t12</div>
+        <div class="code-scroll">running 52 tests
+test watchers::tests::insert_list_cancel_and_cancel_all_work ... ok
+test sidebar::tests::label_query_filters_agents_by_key_value ... ok
+test result: ok. 52 passed; 0 failed</div>
+        <div><button class="btn sm">Copy output</button></div>
+        <div class="dialog-foot"><button class="btn sm">Close · Esc</button></div>
+      </div>
+
+      <!-- 7. NetworkInviteCreated -->
+      <div class="dialog-card">
+        <div class="row-between"><h3 class="dialog-title">Network invite created</h3><span class="src-tag">NetworkInviteCreated</span></div>
+        <div class="muted">Invite inv-9f2a · Member · expires at Unix 1700003600</div>
+        <div style="background:#fff; padding:8px; border-radius:6px; align-self:flex-start;">
+          <!-- Inline clean SVG QR representation matching gpui::img ImageFormat::Svg rendering -->
+          <svg width="96" height="96" viewBox="0 0 21 21" xmlns="http://www.w3.org/2000/svg">
+            <rect width="21" height="21" fill="#ffffff"/>
+            <path fill="#111111" d="M1,1 h7 v7 h-7 z M2,2 v5 h5 v-5 z M3,3 h3 v3 h-3 z M13,1 h7 v7 h-7 z M14,2 v5 h5 v-5 z M15,3 h3 v3 h-3 z M1,13 h7 v7 h-7 z M2,14 v5 h5 v-5 z M3,15 h3 v3 h-3 z M9,2 h2 v2 h-2 z M10,6 h2 v2 h-2 z M9,10 h4 v2 h-4 z M14,10 h2 v4 h-2 z M18,12 h2 v3 h-2 z M10,15 h3 v4 h-3 z M15,17 h4 v2 h-4 z"/>
+          </svg>
+        </div>
+        <div class="code-scroll" style="max-height:48px;">herdr://invite/inv-9f2a?k=ed25519:94be1a88d0f2</div>
+        <div class="alert warn">OS warning: firewall may require UDP port 7840 open for direct P2P.</div>
+        <div><button class="btn sm">Copy invite token</button></div>
+        <div class="dialog-foot"><button class="btn sm">Close · Esc</button></div>
+      </div>
+
+      <!-- 8. FileEditor -->
+      <div class="dialog-card">
+        <div class="row-between"><h3 class="dialog-title">File viewer &amp; editor</h3><button class="btn sm" id="file-load-toggle">切换 Loading / Loaded</button></div>
+        <div class="muted mono">build-box:crates/core/client.rs · 1302 lines</div>
+        <div id="file-loading-view" style="display:none; padding:16px 0;" class="row"><div class="spinner"></div><span class="muted">Reading remote/local file…</span></div>
+        <div id="file-loaded-view" class="col">
+          <label class="field-lbl">File contents (file.write)</label>
+          <textarea class="textarea mono">pub async fn machine_exec_params(&amp;self, params: &amp;ExecParams) { ... }</textarea>
+          <div><button class="btn sm primary">Save full file</button></div>
+          <label class="field-lbl">Exact search snippet (file.edit old → new)</label>
+          <input class="input mono" value="old_snippet()" />
+          <input class="input mono" value="new_snippet()" />
+          <div><button class="btn sm">Apply exact edit</button></div>
+        </div>
+        <div class="dialog-foot"><button class="btn sm">Close · Esc</button></div>
+      </div>
+
+      <!-- 9. ApiSchema -->
+      <div class="dialog-card">
+        <div class="row-between"><h3 class="dialog-title">herdr-core API schema</h3><span class="src-tag">rpc.discover</span></div>
+        <div class="muted">OpenRPC 0.1.23 · 36 methods</div>
+        <input class="input" id="schema-filter" placeholder="Filter methods: terminal., machine., file., …" />
+        <div class="code-scroll" id="schema-list" style="max-height:165px;"></div>
+        <div><button class="btn sm">Copy raw OpenRPC JSON</button></div>
+        <div class="dialog-foot"><button class="btn sm">Close · Esc</button></div>
+      </div>
+
+      <!-- 10-14. Compact Upgraded Dialogs -->
+      <div class="dialog-card">
+        <div class="row-between"><h3 class="dialog-title">升级弹窗 5 连（Extended Dialogs）</h3><span class="src-tag">AddMachine · Invite · Login · Relay · Access</span></div>
+        <div class="kv"><span class="k">AddMachine</span><span class="v">新增 <code class="mono">Temporary sandbox: On/Off</code></span></div>
+        <div class="kv"><span class="k">CreateNetworkInvite</span><span class="v">新增 <code class="mono">inbound</code> / <code class="mono">outbound</code> / <code class="mono">ttl</code> / <code class="mono">Admin</code> / <code class="mono">Hidden</code></span></div>
+        <div class="kv"><span class="k">HostedLogin</span><span class="v">新增 <code class="mono">Cloud URL override</code> + <code class="mono">Cancel pending login</code></span></div>
+        <div class="kv"><span class="k">SetNetworkRelay</span><span class="v">新增 <code class="mono">claim_token</code> / <code class="mono">qad_port</code> / <code class="mono">ca_sha256</code></span></div>
+        <div class="kv"><span class="k">DeviceAccess</span><span class="v">新增 <code class="mono">Remove expiry (no_expiry)</code></span></div>
+        <div class="alert success" style="margin-top:6px;">全部通过 dialogs.rs 的 Single-line vs Multiline 校验隔离，并在 window.rs 的 submit_dialog 完整分发到 CoreClient。</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 8: CONTEXT MENU & PALETTE -->
+  <section class="section" data-section="menus">
+    <div class="sec-head">
+      <h2>8. Context Menu &amp; Command Palette（高亮新增能力入口）</h2>
+      <span class="src-tag">crates/ui/src/context_menus.rs · crates/ui/src/window.rs</span>
+    </div>
+    <div class="grid-2">
+      <div class="card">
+        <div class="row-between">
+          <div class="card-title">Pane 右键菜单</div>
+          <button class="btn sm" id="ctx-live-btn">切换状态: Live</button>
+        </div>
+        <div class="ctx-menu" id="ctx-menu-box"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Command Palette 命令行（支持模糊过滤）</div>
+        <input class="input" id="pal-input" placeholder="输入搜索命令（如 agent / observer / schema / wait / core）" />
+        <div id="pal-list" style="display:flex; flex-direction:column; gap:3px; max-height:290px; overflow-y:auto;"></div>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<script>
+// 1. Theme toggle & Source Tag toggle
+const btnTheme = document.getElementById('btn-theme');
+btnTheme.onclick = () => {
+  const html = document.documentElement;
+  const next = html.dataset.theme === 'dark' ? 'light' : 'dark';
+  html.dataset.theme = next;
+  btnTheme.textContent = next === 'dark' ? '切换到浅色模式' : '切换到深色模式';
+};
+const btnSrc = document.getElementById('btn-src');
+btnSrc.onclick = () => {
+  document.body.classList.toggle('show-src');
+  btnSrc.classList.toggle('active');
+};
+
+// 2. Section Tabs
+document.querySelectorAll('#nav-tabs .nav-tab').forEach(tab => {
+  tab.onclick = () => {
+    document.querySelectorAll('#nav-tabs .nav-tab').forEach(t => t.classList.remove('active'));
+    tab.classList.add('active');
+    const target = tab.dataset.tab;
+    document.querySelectorAll('.section').forEach(sec => {
+      sec.classList.toggle('hidden', target !== 'all' && sec.dataset.section !== target);
+    });
+  };
+});
+
+// 3. Sidebar interactive agents tree + label query + grouped toggle + finished collapse
+const AGENTS = [
+  { addr:'t1', name:'antigravity', space:'herdr-ui', depth:0, state:'working', mark:'spinner', sub:'Orchestrating review', elapsed:'2m', progress:68, keep:true, unread:false, err:false, labels:{role:'coordinator'} },
+  { addr:'t2', name:'claude', space:'herdr-ui', depth:1, state:'blocked', mark:'blocked', sub:'Trust workspace prompt?', elapsed:'45s', progress:null, keep:false, unread:true, err:true, labels:{role:'reviewer', scope:'core'} },
+  { addr:'t3', name:'codex', space:'herdr-ui', depth:2, state:'done', mark:'done', sub:'Unit tests passed', elapsed:'1m', progress:null, keep:false, unread:true, err:false, labels:{role:'tester'} },
+  { addr:'t4', name:'claude', space:'herdr-ui', depth:1, state:'error', mark:'err', sub:'Command timed out', elapsed:'12s', progress:null, keep:false, unread:false, err:false, labels:{role:'reviewer'} },
+  { addr:'t5', name:'gemini', space:'api-gateway', depth:0, state:'idle', mark:'idle', sub:'Ready', elapsed:'5h', progress:null, keep:true, unread:false, err:false, labels:{role:'assistant'} }
+];
+let sbGrouped = true;
+function renderMark(m) {
+  if (m === 'spinner') return '<span class="spinner"></span>';
+  if (m === 'blocked') return '<span class="mark-blocked"></span>';
+  if (m === 'done') return '<span class="mark-done"></span>';
+  if (m === 'err') return '<span class="mark-err">⚠</span>';
+  return '<span class="mark-idle"></span>';
+}
+function matchAgent(a, raw) {
+  const q = raw.trim().toLowerCase();
+  if (!q) return true;
+  if (q.includes('=')) {
+    const [k, v] = q.split('=', 2).map(s => s.trim());
+    if (k) return Object.entries(a.labels).some(([lk, lv]) => lk.toLowerCase() === k && (!v || lv.toLowerCase().includes(v)));
+  }
+  return [a.name, a.space, a.sub, ...Object.keys(a.labels), ...Object.values(a.labels)].some(s => s.toLowerCase().includes(q));
+}
+function renderAgents() {
+  const q = document.getElementById('sb-filter').value;
+  const rows = AGENTS.filter(a => matchAgent(a, q));
+  document.getElementById('sb-agent-count').textContent = rows.length;
+  const el = document.getElementById('sb-agents-container');
+  const rowHtml = (a, idx) => `
+    <div class="agent-row ${a.depth===1?'d1':a.depth>=2?'d2':''} ${idx===0?'selected':''}">
+      <span style="width:14px; text-align:center; color:var(--accent);">${a.name==='antigravity'?'▲':a.name==='claude'?'✦':'⚛'}</span>
+      <div style="flex:1; min-width:0;">
+        <div class="row" style="gap:4px;">
+          <span style="font-size:12.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${a.name}</span>
+          ${a.keep?'<span style="font-size:10px; color:var(--accent);">keep</span>':''}
+        </div>
+        <div style="font-size:11px; color:var(--secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${!sbGrouped ? a.space+' · ' : ''}${a.sub}</div>
+        ${a.progress!==null?`<div class="row" style="gap:5px; margin-top:2px;"><div class="prog-track"><div class="prog-fill" style="width:${a.progress}%;"></div></div><span style="font-size:10px; color:var(--tertiary);">${a.progress}%</span></div>`:''}
+      </div>
+      <div class="row" style="gap:4px; flex-shrink:0;">
+        ${renderMark(a.mark)}
+        ${a.err?'<span class="dot err sm" title="first_message_error"></span>':''}
+        ${a.unread?'<span class="dot warn sm" title="unread"></span>':''}
+        <span style="font-size:11px; color:var(--${a.state==='done'?'success':a.state==='blocked'?'warning':a.state==='error'?'danger':'tertiary'});">${a.state[0].toUpperCase()+a.state.slice(1)} · ${a.elapsed}</span>
+      </div>
+    </div>`;
+  if (!rows.length) { el.innerHTML = '<div class="tertiary" style="padding:6px;">No matching agents</div>'; return; }
+  if (!sbGrouped) { el.innerHTML = rows.map(rowHtml).join(''); return; }
+  const groups = new Map();
+  rows.forEach(a => { if (!groups.has(a.space)) groups.set(a.space, []); groups.get(a.space).push(a); });
+  let html = '';
+  for (const [sp, list] of groups.entries()) {
+    html += `<div class="row-between" style="padding:2px 6px;"><span class="tertiary">${sp}</span>${list.length>1?`<span class="tertiary">${list.length}</span>`:''}</div>`;
+    html += list.map((a, i) => rowHtml(a, sp==='herdr-ui'?i:-1)).join('');
+  }
+  el.innerHTML = html;
+}
+document.getElementById('sb-filter').oninput = renderAgents;
+document.getElementById('sb-group-btn').onclick = () => {
+  sbGrouped = !sbGrouped;
+  document.getElementById('sb-group-btn').textContent = (sbGrouped ? 'Grouped' : 'Priority') + ' ⌄';
+  renderAgents();
+};
+renderAgents();
+
+document.getElementById('fin-toggle').onclick = () => {
+  const list = document.getElementById('fin-list');
+  const open = list.style.display !== 'none';
+  list.style.display = open ? 'none' : 'flex';
+  document.getElementById('fin-arrow').textContent = open ? '›' : '⌄';
+};
+
+// 4. Settings Network Card switcher
+function renderNetCard(mode) {
+  const el = document.getElementById('net-card-container');
+  if (mode === 'unsupported') {
+    el.innerHTML = `<div class="card" style="background:var(--grouped);"><div class="card-title">Iroh network</div><div class="muted">This herdr-core build does not expose network.* methods.</div></div>`;
+    return;
+  }
+  const danger = mode === 'danger';
+  el.innerHTML = `
+    <div class="card" style="background:var(--grouped);">
+      <div class="card-title">Iroh network</div>
+      ${danger ? '<div class="alert danger">SECURITY WARNING: equivocated core identity detected on the network.</div><div class="alert danger">Sync error: relay handshake timeout</div>' : ''}
+      <div class="kv"><span class="k">Mode · Role</span><span class="v">hosted · Admin</span></div>
+      <div class="kv"><span class="k">Fingerprint</span><span class="v mono">abcd-1234-ef90 <button class="btn sm">Copy</button></span></div>
+      <div class="kv"><span class="k">Relay</span><span class="v">https://relay.herdr.dev (connected)</span></div>
+      <div class="kv"><span class="k">Sync state · Ticket exp</span><span class="v">${danger?'degraded':'synced'} · 1700005000</span></div>
+      ${danger ? '<div class="alert warn">Shadowed member: build-box-net is overridden by SSH machine build-box</div>' : ''}
+      <div class="row">
+        <button class="btn sm" disabled>Join login…</button>
+        <button class="btn sm">Cancel login</button>
+        <button class="btn sm">Set relay…</button>
+        <button class="btn sm primary">Create invite…</button>
+        <button class="btn sm danger">Leave</button>
+      </div>
+      <div class="tertiary" style="margin-top:4px; font-weight:600;">Pending invites (PendingInviteSummary)</div>
+      <div class="row-between"><span class="muted">Invite inv-42a · Admin · in: everyone / out: everyone</span><button class="btn sm danger">Cancel</button></div>
+    </div>`;
+}
+document.getElementById('net-state-select').onchange = e => renderNetCard(e.target.value);
+renderNetCard('connected');
+
+// 5. Dialog interactive controls
+let keysMode = false;
+document.getElementById('send-mode-btn').onclick = () => {
+  keysMode = !keysMode;
+  document.getElementById('send-mode-btn').textContent = 'Send key sequence instead of text: ' + (keysMode ? 'On' : 'Off');
+  document.getElementById('send-mode-msg').style.display = keysMode ? 'none' : 'block';
+  document.getElementById('send-mode-keys').style.display = keysMode ? 'block' : 'none';
+};
+let termComplete = true;
+document.getElementById('term-out-toggle').onclick = () => {
+  termComplete = !termComplete;
+  document.getElementById('term-out-status').textContent = termComplete
+    ? 'Complete history for build-box/t12'
+    : 'Partial history for build-box/t12 (working — full-screen app not scrolled)';
+};
+let fileLoading = false;
+document.getElementById('file-load-toggle').onclick = () => {
+  fileLoading = !fileLoading;
+  document.getElementById('file-loading-view').style.display = fileLoading ? 'flex' : 'none';
+  document.getElementById('file-loaded-view').style.display = fileLoading ? 'none' : 'flex';
+};
+const METHODS = [
+  'doc.get','doc.set','events.subscribe','file.edit','file.read','file.write','hello',
+  'machine.add','machine.connect','machine.exec','machine.list','machine.rename','machine.rm',
+  'rpc.discover','server.restart','server.status','server.stop','templates.list',
+  'terminal.attach','terminal.get','terminal.interrupt','terminal.keep','terminal.keys',
+  'terminal.label','terminal.list','terminal.put','terminal.put_abort','terminal.put_begin',
+  'terminal.put_chunk','terminal.put_finish','terminal.read','terminal.rm','terminal.run',
+  'terminal.send','terminal.wait'
+];
+function renderMethods() {
+  const q = document.getElementById('schema-filter').value.trim().toLowerCase();
+  document.getElementById('schema-list').textContent = METHODS.filter(m => !q || m.includes(q)).join('\n');
+}
+document.getElementById('schema-filter').oninput = renderMethods;
+renderMethods();
+
+// 6. Context Menu & Palette
+let ctxLive = true;
+function renderCtxMenu() {
+  const items = [
+    ['Focus pane', ''], ['Zoom pane', ''], ['Split right', ''], ['Split down', ''],
+    ['Find…', ''], ['Copy mode', ''],
+    ['Send message / keys…', 'new'], ['Watch output / stop…', 'new'],
+    ['Spawn child agent…', 'new'], ['Toggle observer mode', 'new'], ['View output…', 'new'],
+    ['Rename pane…', ''], ['Details', ''], ['Clear terminal (ctrl+l)', '']
+  ];
+  if (!ctxLive) items.push(['Restart terminal', '']);
+  items.push(['Close pane', 'danger']);
+  document.getElementById('ctx-menu-box').innerHTML = items.map(([label, cls], i) =>
+    `<div class="ctx-item ${cls} ${i===6?'sel':''}"><span>${label}</span>${cls==='new'?'<span style="margin-left:auto; font-size:10px;" class="brand-badge">New</span>':''}</div>`
+  ).join('');
+}
+document.getElementById('ctx-live-btn').onclick = () => {
+  ctxLive = !ctxLive;
+  document.getElementById('ctx-live-btn').textContent = '切换状态: ' + (ctxLive ? 'Live' : 'Exited');
+  renderCtxMenu();
+};
+renderCtxMenu();
+
+const PALETTE = [
+  ['Agents', 'Spawn Agent / Terminal…', 'Launch a child agent or labeled terminal', true],
+  ['Terminal', 'Send Message or Keys…', 'Send prompt text or keystrokes to focused terminal', true],
+  ['Agents', 'Watch Terminal Output / Exit…', 'Wait for output regex or completion via terminal.wait', true],
+  ['Terminal', 'View Terminal Output History…', 'Read full scrollback output via terminal.read', true],
+  ['Terminal', 'Toggle Observer Mode on Focused Pane', 'Attach read-only without stealing size control', true],
+  ['Terminal', 'Edit Focused Scrollback in Editor', 'Open scrollback in $VISUAL / $EDITOR', true],
+  ['Core', 'Inspect Core API Schema (OpenRPC)…', 'Browse live methods exposed by herdr-core', true],
+  ['Core', 'Update herdr-core (hc update)', 'Run hc update --json for the local core', true],
+  ['Core', 'Restart Core with Fresh Environment', 'Pass current app environment to server.restart', true],
+  ['Workspace', 'New Workspace…', 'Create local or SSH workspace', false],
+  ['App', 'Open Settings', 'Themes, terminal, core runtime, machines', false]
+];
+function renderPalette() {
+  const q = document.getElementById('pal-input').value.trim().toLowerCase();
+  const list = PALETTE.filter(([cat, t, sub]) => !q || (cat + ' ' + t + ' ' + sub).toLowerCase().includes(q));
+  document.getElementById('pal-list').innerHTML = list.map(([cat, t, sub, isNew], i) => `
+    <div class="ctx-item ${i===0?'sel':''}" style="justify-content:space-between;">
+      <div>
+        <div style="font-weight:500;">${t} ${isNew?'<span class="brand-badge">New</span>':''}</div>
+        <div class="tertiary">${cat} · ${sub}</div>
+      </div>
+    </div>`).join('') || '<div class="muted" style="padding:8px;">No commands matched</div>';
+}
+document.getElementById('pal-input').oninput = renderPalette;
+renderPalette();
+
+// Simulate button click feedback
+document.getElementById('upd-core-btn').onclick = function() {
+  this.textContent = 'Updating core…';
+  this.disabled = true;
+  setTimeout(() => { this.textContent = 'Update core'; this.disabled = false; }, 1200);
+};
+</script>
+</body>
+</html>

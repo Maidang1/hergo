@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use gpui::{App, Entity, Window, actions};
-use herdr_core_client::TemplateInfo;
+use herdr_core_client::{CoreConfig, HolderInfo, LoginSession, TemplateInfo};
 use herdr_design::{Palette, Shape};
 use herdr_git_diff::{Changes, Commit, Diff, HighlightedDiff, Layout as DiffLayout, SearchResults};
 use herdr_prefs::{LayoutTemplate, Settings};
@@ -183,6 +183,58 @@ pub enum DialogKind {
         outbound: String,
         admin: bool,
     },
+    SpawnAgent {
+        parent: Option<String>,
+        template: Option<String>,
+        machine: Option<String>,
+        cwd: String,
+    },
+    SendToTerminal {
+        address: String,
+        is_blocked: bool,
+        default_keys: bool,
+    },
+    WatchTerminal {
+        address: String,
+    },
+    EditLabels {
+        address: String,
+    },
+    EditHcTemplate {
+        existing_name: Option<String>,
+        name: String,
+        description: String,
+        command: String,
+        body: String,
+    },
+    TerminalOutput {
+        address: String,
+        text: String,
+        complete: bool,
+        why: Option<String>,
+    },
+    NetworkInviteCreated {
+        id: String,
+        token: String,
+        admin: bool,
+        expires_at: u64,
+        qr_svg: Option<String>,
+        os_warning: Option<String>,
+    },
+    FileEditor {
+        machine: Option<String>,
+        path: String,
+        cwd: Option<String>,
+        content: String,
+        lines: u64,
+        loading: bool,
+    },
+    ApiSchema {
+        version: String,
+        method_count: usize,
+        methods: Vec<String>,
+        raw_json: String,
+    },
 }
 
 /// Live dialog state held by the window controller.
@@ -194,6 +246,8 @@ pub struct DialogState {
     pub third_input: String,
     pub toggle: bool,
     pub selected_option: Option<String>,
+    pub extra: BTreeMap<String, String>,
+    pub flags: BTreeMap<String, bool>,
     pub error: Option<String>,
     pub info: Option<String>,
     pub busy: bool,
@@ -261,6 +315,56 @@ pub enum UiAction {
     EnterCopyMode(Option<String>),
     RestartPane(String),
     CyclePane(bool),
+    ToggleObservePane(String),
+    ClaimSizeControl(String),
+    ReadTerminalOutput {
+        address: String,
+        lines: usize,
+    },
+    EditScrollback(String),
+    SendToTerminal {
+        address: String,
+        text: String,
+        force: bool,
+        wait: bool,
+        if_status: Option<String>,
+    },
+    SendKeysToTerminal {
+        address: String,
+        keys: Vec<String>,
+    },
+    SpawnAgent {
+        parent: Option<String>,
+        name: Option<String>,
+        cwd: String,
+        machine: Option<String>,
+        template: Option<String>,
+        command: Option<String>,
+        env: BTreeMap<String, String>,
+        labels: BTreeMap<String, String>,
+        keep: bool,
+        rm: bool,
+        outlive_parent: bool,
+        no_notify: bool,
+    },
+    SetTerminalLabel {
+        address: String,
+        key: String,
+        value: String,
+    },
+    RemoveTerminalLabel {
+        address: String,
+        key: String,
+    },
+    RemoveAllFinishedTerminals,
+    ToggleFinishedExpanded,
+    WatchTerminal {
+        address: String,
+        output: Option<String>,
+        children: Option<String>,
+        timeout_secs: Option<f64>,
+    },
+    CancelWatcher(String),
 
     // Sidebar & Agents
     SetSidebarWidth(f32),
@@ -337,12 +441,29 @@ pub enum UiAction {
     RefreshCoreRuntime,
     ReconnectCore,
     RestartCore,
+    RestartCoreFresh,
     StopCore,
+    UpdateCore,
+    InspectApiSchema,
+    SwitchCoreSession {
+        session: String,
+        socket: Option<String>,
+    },
+    SaveCoreConfig(CoreConfig),
     RefreshTemplates,
     LaunchTemplate {
         name: String,
         new_space: bool,
     },
+    OpenEditHcTemplate(Option<String>),
+    SaveHcTemplate {
+        existing_name: Option<String>,
+        name: String,
+        description: String,
+        command: String,
+        body: String,
+    },
+    DeleteHcTemplate(String),
     SaveLayoutTemplate {
         name: String,
     },
@@ -354,6 +475,7 @@ pub enum UiAction {
         target: String,
         via: bool,
         session: Option<String>,
+        temporary: bool,
     },
     ConnectMachine(String),
     RenameMachine {
@@ -361,17 +483,32 @@ pub enum UiAction {
         new_name: String,
     },
     RemoveMachine(String),
+    RemoveMachineSshOnly(String),
+    LoginMachine(String),
+    UpdateMachineCore(String),
+    PullRemoteDoc(String),
+    PushRemoteDoc(String),
     CreateNetworkInvite {
         name: String,
         ephemeral: bool,
+        admin: bool,
+        hidden: bool,
+        inbound: Option<String>,
+        outbound: Option<String>,
+        ttl: Option<String>,
     },
     CancelNetworkInvite(String),
     LeaveNetwork,
     StartHostedLogin {
         name: String,
+        cloud_url: Option<String>,
     },
+    CancelHostedLogin,
     SetNetworkRelay {
         url: String,
+        claim_token: Option<String>,
+        qad_port: Option<u16>,
+        ca_sha256: Option<String>,
     },
     SetMachineAccess {
         machine: String,
@@ -390,6 +527,26 @@ pub enum UiAction {
         keep: bool,
     },
 
+    // File Viewer / Editor (`file.read`, `file.write`, `file.edit`)
+    OpenFileEditor {
+        machine: Option<String>,
+        path: String,
+        cwd: Option<String>,
+    },
+    SaveFileWrite {
+        machine: Option<String>,
+        path: String,
+        cwd: Option<String>,
+        content: String,
+    },
+    ApplyFileEdit {
+        machine: Option<String>,
+        path: String,
+        cwd: Option<String>,
+        old: String,
+        new: String,
+    },
+
     // Modals
     OpenDialog(DialogKind),
     CloseDialog,
@@ -399,6 +556,14 @@ pub enum UiAction {
         third: String,
         toggle: bool,
         selected_option: Option<String>,
+    },
+    SetDialogExtra {
+        key: String,
+        value: String,
+    },
+    SetDialogFlag {
+        key: String,
+        value: bool,
     },
     SubmitDialog,
 
@@ -466,6 +631,18 @@ pub struct ChromeProps {
     pub connection: ConnectionState,
 }
 
+/// Summary of a finished terminal shown in the sidebar's Finished section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedTerminalRow {
+    pub address: String,
+    pub title: String,
+    pub machine: Option<String>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub reason: Option<String>,
+    pub finished_ms: Option<u64>,
+}
+
 /// Props for the collapsible sidebar (`sidebar.rs`).
 #[derive(Debug, Clone)]
 pub struct SidebarProps {
@@ -483,6 +660,9 @@ pub struct SidebarProps {
     pub machines: Vec<MachineInfo>,
     pub selected_agent: Option<String>,
     pub connection: ConnectionState,
+    pub finished_terminals: Vec<FinishedTerminalRow>,
+    pub hidden_finished: u64,
+    pub finished_expanded: bool,
 }
 
 /// Props for the top tab strip (`tabbar.rs`).
@@ -514,11 +694,22 @@ pub struct PaneViewCard {
     pub program_state: Option<ProgramState>,
     pub status_kind: Option<String>,
     pub status_msg: String,
+    pub progress: Option<u8>,
+    pub turn: u64,
+    pub first_message_error: Option<String>,
+    pub keep: bool,
     pub cwd: String,
     pub is_live: bool,
     pub is_focused: bool,
     pub is_zoomed: bool,
     pub unread: bool,
+    pub observing: bool,
+    pub leads_size: bool,
+    pub grid_cols: u16,
+    pub grid_rows: u16,
+    pub recovering_reason: Option<String>,
+    pub finished_output: Option<String>,
+    pub exit_summary: Option<String>,
     pub terminal: Option<Entity<TerminalView>>,
 }
 
@@ -532,6 +723,7 @@ pub struct PaneGridProps {
     pub splits: Vec<SplitRect>,
     pub is_zoomed: bool,
     pub resize_mode: bool,
+    pub connecting: bool,
     pub empty_message: Option<String>,
 }
 
@@ -580,6 +772,7 @@ pub struct ShortcutPanelProps {
 pub struct ChangesProps {
     pub theme: UiTheme,
     pub open: bool,
+    pub repo_machine: Option<String>,
     pub repo_dir: Option<String>,
     pub loading: bool,
     pub error: Option<String>,
@@ -604,6 +797,7 @@ pub struct DetailsProps {
     pub focused_pane: Option<String>,
     pub sidebar_entry: Option<SidebarInfoEntry>,
     pub core_info: Option<CoreInfo>,
+    pub watchers: Vec<crate::watchers::WatcherSummary>,
 }
 
 /// One queued or recent attention/done reminder (`reminders.rs`).
@@ -624,30 +818,54 @@ pub struct RemindersProps {
     pub theme: UiTheme,
     pub open: bool,
     pub items: Vec<ReminderItem>,
+    pub watchers: Vec<crate::watchers::WatcherSummary>,
 }
 
 /// Live `hc` server runtime diagnostics shown in Settings -> Core Runtime.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CoreRuntimeInfo {
     pub connected: bool,
+    pub core_id: String,
+    pub core_name: String,
     pub version: String,
+    pub pid: u32,
     pub session: String,
     pub socket_path: String,
     pub hc_binary: String,
     pub uptime_secs: u64,
+    pub live_count: usize,
+    pub finished_count: usize,
     pub terminal_count: usize,
     pub machine_count: usize,
+    pub holders: Vec<HolderInfo>,
+    pub installed_by: Option<String>,
+    pub keeps_running_after_logout: Option<bool>,
+    pub logout_linger_user: Option<String>,
+    pub login_session: Option<LoginSession>,
+    pub methods: Vec<String>,
+    pub features: Vec<String>,
+    pub core_config: CoreConfig,
+    pub updating: bool,
     pub last_error: Option<String>,
+}
+
+impl CoreRuntimeInfo {
+    #[must_use]
+    pub fn supports(&self, method: &str) -> bool {
+        self.methods.is_empty() || self.methods.iter().any(|m| m == method)
+    }
 }
 
 /// Pending network join invite metadata shown in Settings -> Machines & Network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkInviteRow {
     pub id: String,
-    pub name: String,
-    pub token: Option<String>,
-    pub ephemeral: bool,
-    pub expires_at: Option<u64>,
+    pub admin: bool,
+    pub inbound: String,
+    pub outbound: String,
+    pub expires_at_policy: Option<u64>,
+    pub invite_expires_at: Option<u64>,
+    pub joined: Option<String>,
 }
 
 /// One device in the Iroh network shown in Settings -> Machines & Network.
@@ -669,8 +887,17 @@ pub struct NetworkStatusInfo {
     pub enabled: bool,
     pub admin: bool,
     pub node_id: String,
+    pub mode: Option<String>,
+    pub cloud_url: Option<String>,
+    pub fingerprint: Option<String>,
     pub relay_url: String,
     pub relay_state: String,
+    pub sync_state: Option<String>,
+    pub sync_error: Option<String>,
+    pub equivocated: bool,
+    pub ticket_exp: Option<u64>,
+    pub relays: Vec<String>,
+    pub shadowed: Vec<(String, String)>,
     pub invites: Vec<NetworkInviteRow>,
     pub members: Vec<NetworkMemberRow>,
 }

@@ -12,14 +12,19 @@ use gpui::{
     Subscription, Task, Window, WindowAppearance, div, prelude::*, px,
 };
 use herdr_core_client::{
-    AttachParams, CoreClient, CoreTarget, MachineView, RunParams, SubscriptionMessage,
-    TemplateInfo, TerminalRecord, resolve_socket_path,
+    AttachParams, CoreClient, CoreTarget, Display, Edit, ExecParams, InitialSize, MachineView,
+    NetworkInviteCreateOptions, RunParams, SendParams, SubscriptionMessage, TemplateInfo,
+    TerminalRecord, core_config_path, delete_hc_template, load_core_config, read_hc_template,
+    resolve_socket_path, save_core_config, templates_dir, wait_terminal_cancellable,
+    write_hc_template,
 };
 use herdr_design::{HerdrThemes, herdr_themes, shapes, window_colors};
 use herdr_git_diff::{
     Changes, Commit, Diff, File as DiffFile, HighlightTheme, HighlightedDiff, Layout as DiffLayout,
     Request, Search, SearchCase, SearchOptions, SearchResults, build_diff, highlight,
-    list as git_list, list_commit as git_list_commit, log as git_log, read as git_read,
+    list as git_list, list_commit as git_list_commit, list_commit_with as git_list_commit_with,
+    list_with as git_list_with, log as git_log, log_with as git_log_with, read as git_read,
+    read_with as git_read_with,
 };
 use herdr_prefs::{LayoutTemplate, Settings, Store as PrefsStore};
 use herdr_sidebar_info::{
@@ -34,7 +39,7 @@ use herdr_workspace::layout::Layout;
 use herdr_workspace::machine::{CoreInfo, MachineInfo};
 use herdr_workspace::merge::merge;
 use herdr_workspace::prefix::{PrefixMachine, direct_keys_for_platform};
-use herdr_workspace::projection::{AgentFilter, AppProjection, live_space_cwd};
+use herdr_workspace::projection::{AgentFilter, AppProjection, effective_cwd, live_space_cwd};
 use herdr_workspace::snapshot::{
     ApplyOutcome, Event, EventKind, TerminalSnapshot, snapshot_from_list, snapshot_from_subscribe,
 };
@@ -47,8 +52,8 @@ use uuid::Uuid;
 use crate::state::{
     CancelMode, ChangesProps, ClearPane, ClosePane, CloseTab, CloseWorkspace, ConnectionState,
     ContextMenuKind, CopyMode, CoreRuntimeInfo, CyclePaneNext, CyclePanePrevious, DetailsProps,
-    DialogKind, DialogState, EnterResizeMode, Find, FindNext, FindPrevious, FocusPaneDown,
-    FocusPaneLeft, FocusPaneRight, FocusPaneUp, NetworkInviteRow, NetworkMemberRow,
+    DialogKind, DialogState, EnterResizeMode, Find, FindNext, FindPrevious, FinishedTerminalRow,
+    FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, NetworkInviteRow, NetworkMemberRow,
     NetworkStatusInfo, NewSshWorkspace, NewTab, NewWorkspace, NextTab, NextWorkspace,
     OpenAttention, OpenCommandPalette, OpenPlainWindow, OpenSettings, PaletteItem, PaletteProps,
     PaneGridProps, PaneViewCard, PlainProps, PreviousTab, PreviousWorkspace, Quit, ReconnectCore,
@@ -58,6 +63,7 @@ use crate::state::{
     ToggleDetails, ToggleReminders, ToggleShortcutPanel, ToggleSidebar, ToggleZenMode, ToggleZoom,
     UiAction, UiCommandSink, UiTheme, WorkspacePicker,
 };
+use crate::watchers::WatcherManager;
 
 /// Connection & subscription events pushed into GPUI windows from the Tokio supervisor.
 #[derive(Clone)]
@@ -80,6 +86,7 @@ pub enum WindowCoreEvent {
 #[derive(Clone)]
 pub struct AppPlatformHooks {
     pub on_reconnect: Arc<dyn Fn() + Send + Sync>,
+    pub on_switch_target: Arc<dyn Fn(CoreTarget) + Send + Sync>,
     pub on_notify: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_open_plain: Arc<dyn Fn(&mut App) + Send + Sync>,
     pub on_open_full: Arc<dyn Fn(&mut App) + Send + Sync>,
@@ -90,6 +97,7 @@ impl Default for AppPlatformHooks {
     fn default() -> Self {
         Self {
             on_reconnect: Arc::new(|| {}),
+            on_switch_target: Arc::new(|_| {}),
             on_notify: Arc::new(|_, _| {}),
             on_open_plain: Arc::new(|_| {}),
             on_open_full: Arc::new(|_| {}),
@@ -181,8 +189,11 @@ pub struct MainWindow {
     last_title: String,
 
     collector: Option<SidebarCollector>,
+    collector_client: Arc<std::sync::RwLock<Option<Arc<CoreClient>>>>,
+    collector_pids: Arc<std::sync::RwLock<BTreeMap<String, u32>>>,
     sidebar_entries: BTreeMap<String, SidebarInfoEntry>,
 
+    changes_machine: Option<String>,
     changes_repo: Option<String>,
     changes_loading: bool,
     changes_error: Option<String>,
@@ -198,11 +209,22 @@ pub struct MainWindow {
     changes_generation: u64,
 
     core_runtime: CoreRuntimeInfo,
+    core_target: CoreTarget,
     templates: Vec<TemplateInfo>,
     layout_templates: Vec<LayoutTemplate>,
     machines: Vec<MachineInfo>,
     network: NetworkStatusInfo,
     reminders: Vec<ReminderItem>,
+    watchers: WatcherManager,
+    observed_panes: BTreeSet<String>,
+    resumed_attach: BTreeSet<String>,
+    recovering_panes: BTreeMap<String, String>,
+    terminal_outputs: BTreeMap<String, String>,
+    getting_terminals: BTreeSet<String>,
+    last_terminal_get: Instant,
+    finished_expanded: bool,
+    finished_terminals: Vec<FinishedTerminalRow>,
+    hidden_finished: u64,
 
     _tick_task: Task<()>,
     _appearance_sub: Option<Subscription>,
@@ -231,10 +253,13 @@ impl MainWindow {
             .session
             .clone()
             .unwrap_or_else(|| "default".into());
+        let collector_client = Arc::new(std::sync::RwLock::new(None));
+        let collector_pids = Arc::new(std::sync::RwLock::new(BTreeMap::new()));
         let collector = {
             let _guard = config.tokio.enter();
-            let process_info = Arc::new(|_, _| Box::pin(async { Ok(None) }) as _);
-            Some(SidebarCollector::new(process_info))
+            let runner = crate::remote::core_sidebar_runner(Arc::clone(&collector_client));
+            let process_info = crate::remote::snapshot_process_info(Arc::clone(&collector_pids));
+            Some(SidebarCollector::with_machine_runner(runner, process_info))
         };
 
         let weak = cx.weak_entity();
@@ -270,6 +295,7 @@ impl MainWindow {
             tokio: config.tokio,
             prefs: config.prefs,
             hooks: config.hooks,
+            core_target: config.target,
             focus,
             client: None,
             epoch: 0,
@@ -323,7 +349,10 @@ impl MainWindow {
             pane_bounds: Size::new(px(900.0), px(700.0)),
             last_title: String::new(),
             collector,
+            collector_client,
+            collector_pids,
             sidebar_entries: BTreeMap::new(),
+            changes_machine: None,
             changes_repo: None,
             changes_loading: false,
             changes_error: None,
@@ -339,13 +368,29 @@ impl MainWindow {
             changes_generation: 0,
             core_runtime: CoreRuntimeInfo {
                 connected: false,
+                core_id: String::new(),
+                core_name: String::new(),
                 version: String::new(),
+                pid: 0,
                 session: session_name,
                 socket_path,
                 hc_binary,
                 uptime_secs: 0,
+                live_count: 0,
+                finished_count: 0,
                 terminal_count: 0,
                 machine_count: 0,
+                holders: Vec::new(),
+                installed_by: None,
+                keeps_running_after_logout: None,
+                logout_linger_user: None,
+                login_session: None,
+                methods: Vec::new(),
+                features: Vec::new(),
+                core_config: core_config_path()
+                    .and_then(|p| load_core_config(&p).ok())
+                    .unwrap_or_default(),
+                updating: false,
                 last_error: None,
             },
             templates: Vec::new(),
@@ -353,6 +398,16 @@ impl MainWindow {
             machines: Vec::new(),
             network: NetworkStatusInfo::default(),
             reminders: Vec::new(),
+            watchers: WatcherManager::default(),
+            observed_panes: BTreeSet::new(),
+            resumed_attach: BTreeSet::new(),
+            recovering_panes: BTreeMap::new(),
+            terminal_outputs: BTreeMap::new(),
+            getting_terminals: BTreeSet::new(),
+            last_terminal_get: Instant::now(),
+            finished_expanded: false,
+            finished_terminals: Vec::new(),
+            hidden_finished: 0,
             _tick_task: tick_task,
             _appearance_sub: appearance_sub,
         };
@@ -385,6 +440,9 @@ impl MainWindow {
                 self.doc_in_flight = false;
                 self.doc_dirty = false;
                 self.client = Some(Arc::clone(&client));
+                if let Ok(mut guard) = self.collector_client.write() {
+                    *guard = Some(Arc::clone(&client));
+                }
                 let hello = client.hello_info();
                 let core = CoreInfo {
                     id: hello.core.id.clone(),
@@ -395,8 +453,17 @@ impl MainWindow {
                     version: version.clone(),
                 };
                 self.core_runtime.connected = true;
+                self.core_runtime.core_id = hello.core.id.clone();
+                self.core_runtime.core_name = hello.core.name.clone();
                 self.core_runtime.version = version;
+                self.core_runtime.login_session = hello.login_session.clone();
+                self.core_runtime.methods = hello.methods.clone();
+                self.core_runtime.features = hello.features.clone();
+                self.core_runtime.keeps_running_after_logout = hello.keeps_running_after_logout;
+                self.core_runtime.logout_linger_user = hello.logout_linger_user.clone();
                 self.core_runtime.last_error = None;
+                self.recovering_panes.clear();
+                self.getting_terminals.clear();
 
                 match snapshot_from_subscribe(&snapshot_value) {
                     Ok(snap) => {
@@ -419,8 +486,14 @@ impl MainWindow {
             WindowCoreEvent::Disconnected { epoch, reason } => {
                 if epoch >= self.epoch {
                     self.client = None;
+                    if let Ok(mut guard) = self.collector_client.write() {
+                        *guard = None;
+                    }
                     self.core_runtime.connected = false;
                     self.core_runtime.last_error = Some(reason.clone());
+                    self.recovering_panes.clear();
+                    self.getting_terminals.clear();
+                    self.watchers.cancel_all();
                     self.connection = ConnectionState::Reconnecting { reason };
                     self.update_window_title(window);
                 }
@@ -462,6 +535,19 @@ impl MainWindow {
                         }
                         return;
                     }
+                    let lost_addr =
+                        (parsed.kind == EventKind::Lost).then(|| parsed.address.clone());
+                    let lost_reason = parsed
+                        .patch
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .or_else(|| parsed.terminal.as_ref().and_then(|t| t.reason.as_deref()))
+                        .unwrap_or("connection lost")
+                        .to_owned();
+                    let restarted_addr =
+                        (parsed.kind == EventKind::Restarted).then(|| parsed.address.clone());
+                    let finished_addr =
+                        (parsed.kind == EventKind::Finished).then(|| parsed.address.clone());
                     let mut next = (*self.snapshot).clone();
                     match next.apply(&parsed) {
                         ApplyOutcome::Changed => {
@@ -475,6 +561,28 @@ impl MainWindow {
                         }
                         ApplyOutcome::Unchanged | ApplyOutcome::Stale => return,
                     }
+                    if let Some(addr) = lost_addr
+                        && self.snapshot.terminal(&addr).is_some_and(|t| t.keep)
+                    {
+                        self.recovering_panes.insert(addr.clone(), lost_reason);
+                        self.panes.remove(&addr);
+                        self.terminal_subs.remove(&addr);
+                        self.attaching.remove(&addr);
+                    }
+                    if let Some(addr) = restarted_addr {
+                        self.recovering_panes.remove(&addr);
+                        self.resumed_attach.insert(addr.clone());
+                        self.panes.remove(&addr);
+                        self.terminal_subs.remove(&addr);
+                        self.attaching.remove(&addr);
+                        self.attach_backoff.remove(&addr);
+                    }
+                    if let Some(addr) = finished_addr
+                        && self.doc.space_of(&addr).is_some()
+                    {
+                        self.recovering_panes.remove(&addr);
+                        self.fetch_finished_output(addr, cx);
+                    }
                 }
             }
         }
@@ -484,7 +592,13 @@ impl MainWindow {
         self.prune_dead_panes();
         self.recompute_projection(window);
         self.sync_attached_directories(cx);
-        if self.changes_open && self.active_repo_dir() != self.changes_repo {
+        if self.changes_open
+            && self.active_repo_target()
+                != self
+                    .changes_repo
+                    .as_ref()
+                    .map(|r| (self.changes_machine.clone(), r.clone()))
+        {
             self.refresh_changes(cx);
         }
         self.reconcile_attachments(window, cx);
@@ -689,12 +803,16 @@ impl MainWindow {
         let cwd = std::env::current_dir()
             .ok()
             .map(|p| p.display().to_string());
+        let size = self.estimated_initial_size();
+        let display = self.terminal_display();
         cx.spawn(async move |this, cx| {
             let run_res = rt
                 .spawn(async move {
                     client
                         .terminal_run(&RunParams {
                             cwd,
+                            size: Some(size),
+                            display: Some(display),
                             ..Default::default()
                         })
                         .await
@@ -833,18 +951,26 @@ impl MainWindow {
     fn refresh_runtime_metadata(&mut self, client: Arc<CoreClient>, cx: &mut Context<Self>) {
         let rt = self.tokio.clone();
         let stamp = self.identity.stamp();
+        let supports_network = self.core_runtime.supports("network.status");
         cx.spawn(async move |this, cx| {
             let meta = rt
                 .spawn(async move {
                     let status = client.server_status().await.ok();
                     let templates = client.templates_list().await.ok();
                     let machines = client.machine_list().await.ok();
-                    let net_status = client.network_status().await.ok();
-                    let net_invites = client.network_invite_list().await.ok();
-                    (status, templates, machines, net_status, net_invites)
+                    let list = client.terminal_list(true, None, None).await.ok();
+                    let (net_status, net_invites) = if supports_network {
+                        (
+                            client.network_status().await.ok(),
+                            client.network_invite_list().await.ok(),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    (status, templates, machines, list, net_status, net_invites)
                 })
                 .await;
-            let Ok((status, templates, machines, net_status, net_invites)) = meta else {
+            let Ok((status, templates, machines, list, net_status, net_invites)) = meta else {
                 return;
             };
             let _ = this.update(cx, |win, cx| {
@@ -852,12 +978,42 @@ impl MainWindow {
                     return;
                 }
                 if let Some(st) = status {
+                    win.core_runtime.core_id = st.core.id;
+                    win.core_runtime.core_name = st.core.name;
                     win.core_runtime.version = st.version;
+                    win.core_runtime.pid = st.pid;
                     win.core_runtime.uptime_secs = st.uptime_ms / 1000;
+                    win.core_runtime.live_count = st.live;
+                    win.core_runtime.finished_count = st.finished;
                     win.core_runtime.terminal_count = st.live + st.finished;
+                    win.core_runtime.holders = st.holders;
+                    win.core_runtime.installed_by = st.installed_by;
+                    win.core_runtime.keeps_running_after_logout = st.keeps_running_after_logout;
+                    win.core_runtime.logout_linger_user = st.logout_linger_user;
                 }
                 if let Some(tpl) = templates {
                     win.templates = tpl.templates;
+                }
+                if let Some(list) = list {
+                    win.hidden_finished = list.hidden_finished as u64;
+                    win.finished_terminals = list
+                        .terminals
+                        .into_iter()
+                        .filter(|t| t.state != "live")
+                        .map(|t| FinishedTerminalRow {
+                            machine: t.address.split_once('/').map(|(m, _)| m.to_owned()),
+                            title: t
+                                .name
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| (!t.title.trim().is_empty()).then_some(t.title))
+                                .unwrap_or_else(|| t.address.clone()),
+                            address: t.address,
+                            exit_code: t.exit_code,
+                            signal: t.signal,
+                            reason: t.reason,
+                            finished_ms: t.finished_ms,
+                        })
+                        .collect();
                 }
                 if let Some(list) = machines {
                     win.machines = list
@@ -873,17 +1029,34 @@ impl MainWindow {
                     win.network.enabled = net.joined;
                     win.network.admin = net.admin.unwrap_or(false);
                     win.network.node_id = net.own_key.unwrap_or_default();
+                    win.network.mode = net.mode;
+                    win.network.cloud_url = net.cloud_url;
+                    win.network.fingerprint = net.fingerprint;
+                    win.network.sync_state = net.sync_state;
+                    win.network.sync_error = net.sync_error;
+                    win.network.equivocated = net.equivocated;
+                    win.network.ticket_exp = net.ticket_exp;
+                    win.network.shadowed = net
+                        .shadowed
+                        .into_iter()
+                        .map(|s| (s.machine, s.member))
+                        .collect();
                     win.network.relay_state = net.relay_state.clone().unwrap_or_default();
-                    win.network.relay_url = net
+                    let relays: Vec<String> = net
                         .relays
                         .iter()
-                        .find_map(|relay| {
+                        .filter_map(|relay| {
                             relay.as_str().map(str::to_owned).or_else(|| {
                                 relay.get("url").and_then(Value::as_str).map(str::to_owned)
                             })
                         })
+                        .collect();
+                    win.network.relay_url = relays
+                        .first()
+                        .cloned()
                         .or(net.relay_state)
                         .unwrap_or_default();
+                    win.network.relays = relays;
                     win.network.members = net
                         .members
                         .into_iter()
@@ -924,24 +1097,14 @@ impl MainWindow {
                     win.network.invites = inv
                         .invites
                         .into_iter()
-                        .filter_map(|v| {
-                            let id = v.get("id")?.as_str()?.to_owned();
-                            let name = v
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("Invite")
-                                .to_owned();
-                            let token = v.get("token").and_then(Value::as_str).map(str::to_owned);
-                            let ephemeral =
-                                v.get("ephemeral").and_then(Value::as_bool).unwrap_or(false);
-                            let expires_at = v.get("expires_at").and_then(Value::as_u64);
-                            Some(NetworkInviteRow {
-                                id,
-                                name,
-                                token,
-                                ephemeral,
-                                expires_at,
-                            })
+                        .map(|v| NetworkInviteRow {
+                            id: v.id,
+                            admin: v.admin,
+                            inbound: v.inbound,
+                            outbound: v.outbound,
+                            expires_at_policy: v.expires_at_policy,
+                            invite_expires_at: v.invite_expires_at,
+                            joined: v.joined,
                         })
                         .collect();
                 }
@@ -983,10 +1146,14 @@ impl MainWindow {
             let cwd = self
                 .snapshot
                 .terminal(&address)
-                .map(|t| t.cwd.clone())
+                .map(|t| effective_cwd(t).to_owned())
                 .unwrap_or_default();
             let settings = self.settings.clone();
             let colors = TerminalColors::from_herdr(self.current_herdr_theme());
+            let observe = self.observed_panes.contains(&address);
+            let resumed = self.resumed_attach.remove(&address);
+            let size = self.estimated_initial_size();
+            let display = Some(self.terminal_display());
 
             cx.spawn(async move |_, cx| {
                 let attach_address = address.clone();
@@ -996,14 +1163,14 @@ impl MainWindow {
                         attach_client
                             .terminal_attach(&AttachParams {
                                 terminal: attach_address,
-                                cols: 80,
-                                rows: 24,
+                                cols: size.cols,
+                                rows: size.rows,
                                 history: 20_000,
-                                observe: false,
+                                observe,
                                 resize_notifications: true,
-                                size_control: true,
-                                resumed: false,
-                                display: None,
+                                size_control: !observe,
+                                resumed,
+                                display,
                                 caller: None,
                             })
                             .await
@@ -1033,6 +1200,7 @@ impl MainWindow {
                         let mut tv = TerminalView::new(stream, settings, colors, window, cx);
                         tv.set_prefix(None);
                         tv.set_core_client(Arc::clone(&client));
+                        tv.set_observing(observe, cx);
                         if !cwd.is_empty() {
                             tv.set_directory(cwd, std::env::var_os("HOME").map(Into::into));
                         }
@@ -1044,6 +1212,11 @@ impl MainWindow {
                             TerminalEvent::Title(_) => cx.notify(),
                             TerminalEvent::Closed => {
                                 win.unread_panes.retain(|p| p != &addr);
+                                if !win.snapshot.terminal(&addr).is_some_and(Terminal::is_live) {
+                                    win.panes.remove(&addr);
+                                    win.terminal_subs.remove(&addr);
+                                    win.fetch_finished_output(addr.clone(), cx);
+                                }
                                 cx.notify();
                             }
                             _ => {}
@@ -1057,6 +1230,84 @@ impl MainWindow {
             })
             .detach();
         }
+    }
+
+    fn estimated_initial_size(&self) -> InitialSize {
+        let w = f32::from(self.pane_bounds.width).max(320.0);
+        let h = f32::from(self.pane_bounds.height).max(200.0);
+        let font_sz = self.settings.font_size.max(8.0) * 0.6;
+        let line_h = self.settings.font_size.max(8.0) * self.settings.line_height.max(1.0);
+        let cols = ((w - 24.0) / font_sz).round().clamp(40.0, 300.0) as u16;
+        let rows = ((h - 16.0) / line_h).round().clamp(12.0, 120.0) as u16;
+        InitialSize { cols, rows }
+    }
+
+    fn terminal_display(&self) -> Display {
+        let colors = &self.current_herdr_theme().colors;
+        let hex = |c: herdr_design::Color| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
+        Display {
+            fg: Some(hex(colors.text)),
+            bg: Some(hex(colors.content)),
+            ..Default::default()
+        }
+    }
+
+    fn refresh_terminal_get(&mut self, address: String, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if !self.getting_terminals.insert(address.clone()) {
+            return;
+        }
+        let rt = self.tokio.clone();
+        let stamp = self.identity.stamp();
+        cx.spawn(async move |this, cx| {
+            let rec_addr_guard = address.clone();
+            let res = rt
+                .spawn(async move { client.terminal_get(&address).await })
+                .await;
+            let _ = this.update_in(cx, |win, window, cx| {
+                win.getting_terminals.remove(&rec_addr_guard);
+                if win.identity.check(stamp).is_err() {
+                    return;
+                }
+                if let Ok(Ok(rec)) = res {
+                    win.upsert_terminal_record(&rec);
+                    win.recompute_projection(window);
+                    win.sync_attached_directories(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn fetch_finished_output(&mut self, address: String, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let rt = self.tokio.clone();
+        let stamp = self.identity.stamp();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    client
+                        .terminal_read(&address, Some(200))
+                        .await
+                        .map(|r| (address, r))
+                })
+                .await;
+            if let Ok(Ok((addr, read))) = res {
+                let _ = this.update(cx, |win, cx| {
+                    if win.identity.check(stamp).is_err() {
+                        return;
+                    }
+                    win.terminal_outputs.insert(addr, read.text);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn focus_active_terminal(&self, window: &mut Window, cx: &mut App) {
@@ -1111,17 +1362,28 @@ impl MainWindow {
     fn sync_attached_directories(&self, cx: &mut Context<Self>) {
         let home: Option<std::path::PathBuf> = std::env::var_os("HOME").map(Into::into);
         for (addr, tv) in &self.panes {
-            if let Some(term) = self.snapshot.terminal(addr)
-                && !term.cwd.trim().is_empty()
-            {
-                let cwd = term.cwd.clone();
-                let home = home.clone();
-                tv.update(cx, |view, _| view.set_directory(cwd, home));
+            if let Some(term) = self.snapshot.terminal(addr) {
+                let cwd = effective_cwd(term);
+                if !cwd.trim().is_empty() {
+                    let cwd = cwd.to_owned();
+                    let home = home.clone();
+                    tv.update(cx, |view, _| view.set_directory(cwd, home));
+                }
             }
         }
     }
 
     fn on_tick(&mut self, cx: &mut Context<Self>) {
+        if self.last_terminal_get.elapsed() >= Duration::from_secs(5) {
+            self.last_terminal_get = Instant::now();
+            if let Some(focused) = self
+                .projection
+                .active_space()
+                .and_then(|s| s.focused_pane.clone())
+            {
+                self.refresh_terminal_get(focused, cx);
+            }
+        }
         if let Some(collector) = &self.collector
             && let Some(pub_snap) = collector.latest()
             && pub_snap.target_id == self.epoch
@@ -1189,6 +1451,14 @@ impl MainWindow {
         let Some(collector) = &self.collector else {
             return;
         };
+        if let Ok(mut pids) = self.collector_pids.write() {
+            pids.clear();
+            for term in self.snapshot.terminals() {
+                if let Some(pid) = term.pid.filter(|&p| p > 0) {
+                    pids.insert(term.address.clone(), pid);
+                }
+            }
+        }
         let workspaces = self
             .doc
             .spaces()
@@ -1201,7 +1471,7 @@ impl MainWindow {
                     cwd: self
                         .snapshot
                         .terminal(addr)
-                        .map(|t| t.cwd.clone())
+                        .map(|t| effective_cwd(t).to_owned())
                         .unwrap_or_default(),
                 };
                 let tabs = if space.tabs.is_empty() {
@@ -1227,6 +1497,7 @@ impl MainWindow {
                 WorkspaceSnapshot {
                     id: space.id.clone(),
                     checkout_path,
+                    machine: space.machine.clone(),
                     tabs,
                 }
             })
@@ -1269,14 +1540,38 @@ impl MainWindow {
         live_space_cwd(space, &self.snapshot)
     }
 
+    fn active_repo_target(&self) -> Option<(Option<String>, String)> {
+        let active_id = self.doc.active_space.as_deref()?;
+        let space = self.doc.space(active_id)?;
+        let cwd = live_space_cwd(space, &self.snapshot)?;
+        Some((space.machine.clone(), cwd))
+    }
+
     fn refresh_changes(&mut self, cx: &mut Context<Self>) {
-        let repo = self.active_repo_dir();
-        self.changes_repo = repo.clone();
-        let Some(dir) = repo else {
-            self.changes_error = Some("No active workspace directory".into());
-            self.changes_loading = false;
-            cx.notify();
-            return;
+        let target = self.active_repo_target();
+        let (machine, dir) = match target {
+            Some((machine, dir)) => (machine, dir),
+            None => {
+                self.changes_machine = None;
+                self.changes_repo = None;
+                self.changes_error = Some("No active workspace directory".into());
+                self.changes_loading = false;
+                cx.notify();
+                return;
+            }
+        };
+        self.changes_machine = machine.clone();
+        self.changes_repo = Some(dir.clone());
+        let remote_backend = if let Some(m) = machine {
+            let Some(client) = self.client.clone() else {
+                self.changes_error = Some("Not connected to herdr-core".into());
+                self.changes_loading = false;
+                cx.notify();
+                return;
+            };
+            Some(crate::remote::core_git_backend(client, m))
+        } else {
+            None
         };
         self.changes_generation += 1;
         let generation = self.changes_generation;
@@ -1287,11 +1582,18 @@ impl MainWindow {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    let changes = match commit.as_deref() {
-                        Some(hash) => git_list_commit(&dir, hash).await,
-                        None => git_list(&dir).await,
+                    let changes = match (remote_backend.as_ref(), commit.as_deref()) {
+                        (Some(backend), Some(hash)) => {
+                            git_list_commit_with(backend, &dir, hash).await
+                        }
+                        (Some(backend), None) => git_list_with(backend, &dir).await,
+                        (None, Some(hash)) => git_list_commit(&dir, hash).await,
+                        (None, None) => git_list(&dir).await,
                     };
-                    let commits = git_log(&dir).await.unwrap_or_default();
+                    let commits = match remote_backend.as_ref() {
+                        Some(backend) => git_log_with(backend, &dir).await.unwrap_or_default(),
+                        None => git_log(&dir).await.unwrap_or_default(),
+                    };
                     (changes, commits)
                 })
                 .await;
@@ -1335,6 +1637,14 @@ impl MainWindow {
         let Some(dir) = self.changes_repo.clone() else {
             return;
         };
+        let remote_backend = if let Some(m) = self.changes_machine.clone() {
+            let Some(client) = self.client.clone() else {
+                return;
+            };
+            Some(crate::remote::core_git_backend(client, m))
+        } else {
+            None
+        };
         self.changes_file = Some(path.clone());
         let file = self
             .changes_data
@@ -1365,7 +1675,10 @@ impl MainWindow {
                         commit,
                         file,
                     };
-                    let text = git_read(&req).await?;
+                    let text = match remote_backend.as_ref() {
+                        Some(backend) => git_read_with(backend, &req).await?,
+                        None => git_read(&req).await?,
+                    };
                     let hl = highlight(&path, text.clone(), hl_theme).await?;
                     let diff = build_diff(text).await?;
                     Ok::<_, herdr_git_diff::Error>((diff, hl))
@@ -1534,9 +1847,7 @@ impl MainWindow {
                     third_input: String::new(),
                     toggle: ssh,
                     selected_option: machine,
-                    error: None,
-                    info: None,
-                    busy: false,
+                    ..Default::default()
                 };
             }
             UiAction::CreateWorkspace {
@@ -1555,6 +1866,8 @@ impl MainWindow {
                 let rt = self.tokio.clone();
                 let stamp = self.identity.stamp();
                 let (argv, line) = build_run_command(template.as_deref(), command.as_deref());
+                let size = self.estimated_initial_size();
+                let display = self.terminal_display();
                 cx.spawn(async move |this, cx| {
                     let res = rt
                         .spawn(async move {
@@ -1564,6 +1877,8 @@ impl MainWindow {
                                     line,
                                     cwd: (!cwd.trim().is_empty()).then_some(cwd),
                                     on: machine.clone().filter(|m| !m.trim().is_empty()),
+                                    size: Some(size),
+                                    display: Some(display),
                                     ..Default::default()
                                 })
                                 .await
@@ -1677,6 +1992,9 @@ impl MainWindow {
             }
             UiAction::FocusPane(pane_id) => {
                 self.unread_panes.retain(|p| p != &pane_id);
+                if self.details_open {
+                    self.refresh_terminal_get(pane_id.clone(), cx);
+                }
                 let mut next = self.doc.clone();
                 if let Some(active) = next.active_space.clone()
                     && let Some(space) = next.space_mut(&active)
@@ -1791,10 +2109,505 @@ impl MainWindow {
             }
             UiAction::ClearPane(pane_id) => {
                 if let Some(client) = self.client.clone() {
+                    let keys = vec!["ctrl+l".to_owned()];
                     self.tokio.spawn(async move {
-                        let _ = client.terminal_send(&pane_id, "\x0c", false, true).await;
+                        let _ = client.terminal_keys(&pane_id, &keys).await;
                     });
                 }
+            }
+            UiAction::ToggleObservePane(address) => {
+                if !self.observed_panes.remove(&address) {
+                    self.observed_panes.insert(address.clone());
+                }
+                self.panes.remove(&address);
+                self.terminal_subs.remove(&address);
+                self.attaching.remove(&address);
+                self.attach_backoff.remove(&address);
+                self.reconcile_attachments(window, cx);
+            }
+            UiAction::ClaimSizeControl(address) => {
+                self.observed_panes.remove(&address);
+                self.panes.remove(&address);
+                self.terminal_subs.remove(&address);
+                self.attaching.remove(&address);
+                self.attach_backoff.remove(&address);
+                self.reconcile_attachments(window, cx);
+            }
+            UiAction::ReadTerminalOutput { address, lines } => {
+                if let Some(client) = self.client.clone() {
+                    let rt = self.tokio.clone();
+                    let stamp = self.identity.stamp();
+                    cx.spawn(async move |this, cx| {
+                        let res = rt
+                            .spawn(async move {
+                                client
+                                    .terminal_read(&address, Some(lines))
+                                    .await
+                                    .map(|r| (address, r))
+                            })
+                            .await;
+                        let _ = this.update(cx, |win, cx| {
+                            if win.identity.check(stamp).is_err() {
+                                return;
+                            }
+                            if let Ok(Ok((addr, read))) = res {
+                                win.terminal_outputs.insert(addr.clone(), read.text.clone());
+                                win.dialog = DialogState {
+                                    kind: Some(DialogKind::TerminalOutput {
+                                        address: addr,
+                                        text: read.text,
+                                        complete: read.complete,
+                                        why: read.why,
+                                    }),
+                                    ..Default::default()
+                                };
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            UiAction::EditScrollback(address) => {
+                if let Some(client) = self.client.clone() {
+                    let rt = self.tokio.clone();
+                    let stamp = self.identity.stamp();
+                    let machine = self
+                        .snapshot
+                        .terminal(&address)
+                        .and_then(|t| t.machine().map(str::to_owned));
+                    let space_id = self.doc.space_of(&address).map(|s| s.id.clone());
+                    let size = self.estimated_initial_size();
+                    let display = self.terminal_display();
+                    cx.spawn(async move |this, cx| {
+                        let read_res = rt
+                            .spawn({
+                                let c = Arc::clone(&client);
+                                let addr = address.clone();
+                                async move { c.terminal_read(&addr, Some(5000)).await }
+                            })
+                            .await;
+                        let Ok(Ok(read)) = read_res else {
+                            return;
+                        };
+                        let editor = std::env::var("VISUAL")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                std::env::var("EDITOR")
+                                    .ok()
+                                    .filter(|s| !s.trim().is_empty())
+                            });
+                        let path = std::env::temp_dir()
+                            .join(format!("herdr-scrollback-{}.txt", Uuid::new_v4()));
+                        let written = machine.is_none()
+                            && editor.is_some()
+                            && std::fs::write(&path, &read.text).is_ok();
+                        if written && let Some(ed) = editor {
+                            let spawn_res = rt
+                                .spawn({
+                                    let c = Arc::clone(&client);
+                                    let p = path.display().to_string();
+                                    async move {
+                                        c.terminal_run(&RunParams {
+                                            argv: vec![ed, p],
+                                            size: Some(size),
+                                            display: Some(display),
+                                            ..Default::default()
+                                        })
+                                        .await
+                                    }
+                                })
+                                .await;
+                            if let Ok(Ok(rec)) = spawn_res {
+                                let _ = this.update_in(cx, |win, window, cx| {
+                                    if win.identity.check(stamp).is_err() {
+                                        return;
+                                    }
+                                    win.upsert_terminal_record(&rec);
+                                    let target_space =
+                                        space_id.or_else(|| win.doc.active_space.clone());
+                                    if let Some(sid) = target_space.as_deref() {
+                                        let mut next = win.doc.clone();
+                                        if let Some(sp) = next.space_mut(sid) {
+                                            let layout = sp.active_layout_mut();
+                                            let _ = layout.split(
+                                                &address,
+                                                Direction::Right,
+                                                &rec.address,
+                                            );
+                                            win.doc = next.clone();
+                                            win.recompute_projection(window);
+                                            win.reconcile_attachments(window, cx);
+                                            win.persist_doc(next, cx);
+                                        }
+                                    }
+                                    cx.notify();
+                                });
+                                return;
+                            }
+                        }
+                        let _ = this.update(cx, |win, cx| {
+                            if win.identity.check(stamp).is_err() {
+                                return;
+                            }
+                            win.dialog = DialogState {
+                                kind: Some(DialogKind::TerminalOutput {
+                                    address,
+                                    text: read.text,
+                                    complete: read.complete,
+                                    why: read.why,
+                                }),
+                                ..Default::default()
+                            };
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            UiAction::SendToTerminal {
+                address,
+                text,
+                force,
+                wait,
+                if_status,
+            } => {
+                if let Some(client) = self.client.clone() {
+                    let rt = self.tokio.clone();
+                    let stamp = self.identity.stamp();
+                    cx.spawn(async move |this, cx| {
+                        let res = rt
+                            .spawn(async move {
+                                client
+                                    .terminal_send_params(&SendParams {
+                                        terminal: address,
+                                        text,
+                                        wait,
+                                        force,
+                                        if_status,
+                                        timeout: None,
+                                        caller: None,
+                                    })
+                                    .await
+                            })
+                            .await;
+                        let _ = this.update(cx, |win, cx| {
+                            if win.identity.check(stamp).is_err() {
+                                return;
+                            }
+                            match res {
+                                Ok(Ok(_)) => {
+                                    if matches!(
+                                        win.dialog.kind,
+                                        Some(DialogKind::SendToTerminal { .. })
+                                    ) {
+                                        win.dialog = DialogState::default();
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    win.dialog.busy = false;
+                                    win.dialog.error = Some(format!("Send failed: {err}"));
+                                }
+                                Err(_) => {
+                                    win.dialog.busy = false;
+                                    win.dialog.error = Some("Send task failed.".into());
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            UiAction::SendKeysToTerminal { address, keys } => {
+                if let Some(client) = self.client.clone() {
+                    let rt = self.tokio.clone();
+                    let stamp = self.identity.stamp();
+                    cx.spawn(async move |this, cx| {
+                        let res = rt
+                            .spawn(async move { client.terminal_keys_info(&address, &keys).await })
+                            .await;
+                        let _ = this.update(cx, |win, cx| {
+                            if win.identity.check(stamp).is_err() {
+                                return;
+                            }
+                            match res {
+                                Ok(Ok(_)) => {
+                                    if matches!(
+                                        win.dialog.kind,
+                                        Some(DialogKind::SendToTerminal { .. })
+                                    ) {
+                                        win.dialog = DialogState::default();
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    win.dialog.busy = false;
+                                    win.dialog.error = Some(format!("Send keys failed: {err}"));
+                                }
+                                Err(_) => {
+                                    win.dialog.busy = false;
+                                    win.dialog.error = Some("Send keys task failed.".into());
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            UiAction::SpawnAgent {
+                parent,
+                name,
+                cwd,
+                machine,
+                template,
+                command,
+                env,
+                labels,
+                keep,
+                rm,
+                outlive_parent,
+                no_notify,
+            } => {
+                let Some(client) = self.client.clone() else {
+                    self.dialog.busy = false;
+                    self.dialog.error = Some("Not connected to herdr-core".into());
+                    return;
+                };
+                let (argv, line) = build_run_command(template.as_deref(), command.as_deref());
+                let size = self.estimated_initial_size();
+                let display = self.terminal_display();
+                let rt = self.tokio.clone();
+                let stamp = self.identity.stamp();
+                let active_id = self.doc.active_space.clone();
+                let fallback_cwd = self.active_repo_dir();
+                let run_cwd = (!cwd.trim().is_empty()).then_some(cwd).or(fallback_cwd);
+                let run_on = machine.filter(|m| !m.trim().is_empty());
+                cx.spawn(async move |this, cx| {
+                    let res = rt
+                        .spawn(async move {
+                            client
+                                .terminal_run(&RunParams {
+                                    argv,
+                                    line,
+                                    cwd: run_cwd,
+                                    env,
+                                    labels,
+                                    name: name.filter(|s| !s.trim().is_empty()),
+                                    on: run_on,
+                                    parent,
+                                    caller: None,
+                                    keep,
+                                    rm,
+                                    outlive_parent,
+                                    no_parent: false,
+                                    no_notify,
+                                    size: Some(size),
+                                    display: Some(display),
+                                    wait: false,
+                                    timeout: None,
+                                })
+                                .await
+                        })
+                        .await;
+                    let _ = this.update_in(cx, |win, window, cx| {
+                        if win.identity.check(stamp).is_err() {
+                            return;
+                        }
+                        match res {
+                            Ok(Ok(rec)) => {
+                                win.upsert_terminal_record(&rec);
+                                win.dialog = DialogState::default();
+                                if let Some(sid) = active_id
+                                    .as_deref()
+                                    .or(win.doc.active_space.as_deref())
+                                    .map(str::to_owned)
+                                {
+                                    let mut next = win.doc.clone();
+                                    if let Some(space) = next.space_mut(&sid) {
+                                        let layout = space.active_layout_mut();
+                                        if layout.is_empty() {
+                                            *layout = Layout::single(rec.address);
+                                        } else if let Some(last) =
+                                            layout.panes().last().map(|s| (*s).to_owned())
+                                        {
+                                            let _ =
+                                                layout.split(&last, Direction::Right, &rec.address);
+                                        }
+                                        win.doc = next.clone();
+                                        win.recompute_projection(window);
+                                        win.reconcile_attachments(window, cx);
+                                        win.persist_doc(next, cx);
+                                    }
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                win.dialog.busy = false;
+                                win.dialog.error = Some(format!("Spawn failed: {err}"));
+                            }
+                            Err(_) => {
+                                win.dialog.busy = false;
+                                win.dialog.error = Some("Spawn task failed.".into());
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            UiAction::SetTerminalLabel {
+                address,
+                key,
+                value,
+            } => {
+                if let Some(client) = self.client.clone() {
+                    let rt = self.tokio.clone();
+                    let stamp = self.identity.stamp();
+                    let mut labels = std::collections::HashMap::new();
+                    labels.insert(key, value);
+                    cx.spawn(async move |this, cx| {
+                        let res = rt
+                            .spawn(async move { client.terminal_label(&address, labels).await })
+                            .await;
+                        let _ = this.update_in(cx, |win, window, cx| {
+                            if win.identity.check(stamp).is_err() {
+                                return;
+                            }
+                            if let Ok(Ok(rec)) = res {
+                                win.upsert_terminal_record(&rec);
+                                win.recompute_projection(window);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            UiAction::RemoveTerminalLabel { address, key } => {
+                self.handle_ui_action(
+                    UiAction::SetTerminalLabel {
+                        address,
+                        key,
+                        value: String::new(),
+                    },
+                    window,
+                    cx,
+                );
+            }
+            UiAction::RemoveAllFinishedTerminals => {
+                if let Some(client) = self.client.clone() {
+                    let addrs: Vec<String> = self
+                        .finished_terminals
+                        .iter()
+                        .map(|r| r.address.clone())
+                        .collect();
+                    let rt = self.tokio.clone();
+                    let stamp = self.identity.stamp();
+                    cx.spawn(async move |this, cx| {
+                        let _ = rt
+                            .spawn(async move {
+                                for addr in addrs {
+                                    let _ = client.terminal_rm(&addr).await;
+                                }
+                            })
+                            .await;
+                        let _ = this.update(cx, |win, cx| {
+                            if win.identity.check(stamp).is_err() {
+                                return;
+                            }
+                            if let Some(c) = win.client.clone() {
+                                win.refresh_runtime_metadata(c, cx);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            UiAction::ToggleFinishedExpanded => {
+                self.finished_expanded = !self.finished_expanded;
+            }
+            UiAction::WatchTerminal {
+                address,
+                output,
+                children,
+                timeout_secs,
+            } => {
+                let label = match (output.as_deref(), children.as_deref(), timeout_secs) {
+                    (Some(re), _, _) if !re.trim().is_empty() => format!("output /{re}/"),
+                    (_, Some(ch), _) if !ch.trim().is_empty() => format!("children={ch}"),
+                    (_, _, Some(t)) => format!("exit (timeout {t:.0}s)"),
+                    _ => "until finished".to_owned(),
+                };
+                let (watcher_id, cancel_rx) = self.watchers.insert(address.clone(), label.clone());
+                let target = self.core_target.clone();
+                let rt = self.tokio.clone();
+                let stamp = self.identity.stamp();
+                let space_id = self
+                    .doc
+                    .space_of(&address)
+                    .map(|s| s.id.clone())
+                    .unwrap_or_default();
+                cx.spawn(async move |this, cx| {
+                    let wait_addr = address.clone();
+                    let wait_fut = async move {
+                        wait_terminal_cancellable(
+                            &target,
+                            Some(&wait_addr),
+                            output.as_deref().filter(|s| !s.trim().is_empty()),
+                            children.as_deref().filter(|s| !s.trim().is_empty()),
+                            timeout_secs,
+                        )
+                        .await
+                    };
+                    let outcome = rt
+                        .spawn(async move {
+                            tokio::select! {
+                                _ = cancel_rx => None,
+                                res = wait_fut => Some((address, res)),
+                            }
+                        })
+                        .await;
+                    let _ = this.update(cx, |win, cx| {
+                        if win.identity.check(stamp).is_err() {
+                            return;
+                        }
+                        win.watchers.remove(&watcher_id);
+                        if let Ok(Some((addr, res))) = outcome {
+                            let body = match res {
+                                Ok(w) => format!("{} ({})", w.reason, label),
+                                Err(e) => format!("Watcher error: {e}"),
+                            };
+                            win.reminders.insert(
+                                0,
+                                ReminderItem {
+                                    id: format!("watch-{}", Uuid::new_v4()),
+                                    pane_id: addr.clone(),
+                                    space_id: space_id.clone(),
+                                    title: format!("Watcher · {addr}"),
+                                    body: body.clone(),
+                                    program_state: None,
+                                    unread: true,
+                                },
+                            );
+                            win.active_toast = Some(ToastItem {
+                                title: format!("Watcher · {addr}"),
+                                body,
+                                kind_label: "Watcher".into(),
+                                attention: false,
+                                position: win.settings.toast.position.clone(),
+                                space_id,
+                                pane_id: addr,
+                            });
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            UiAction::CancelWatcher(id) => {
+                self.watchers.cancel(&id);
             }
             UiAction::OpenFind(pane_opt) => {
                 let target = pane_opt.or_else(|| {
@@ -1828,6 +2641,8 @@ impl MainWindow {
                     let space_id = self.doc.space_of(&pane_id).map(|s| s.id.clone());
                     let rt = self.tokio.clone();
                     let stamp = self.identity.stamp();
+                    let size = self.estimated_initial_size();
+                    let display = self.terminal_display();
                     cx.spawn(async move |this, cx| {
                         let res = rt
                             .spawn(async move {
@@ -1835,6 +2650,8 @@ impl MainWindow {
                                     .terminal_run(&RunParams {
                                         cwd,
                                         on: machine,
+                                        size: Some(size),
+                                        display: Some(display),
                                         ..Default::default()
                                     })
                                     .await
@@ -1976,6 +2793,14 @@ impl MainWindow {
             }
             UiAction::ToggleDetails => {
                 self.details_open = !self.details_open;
+                if self.details_open
+                    && let Some(focused) = self
+                        .projection
+                        .active_space()
+                        .and_then(|s| s.focused_pane.clone())
+                {
+                    self.refresh_terminal_get(focused, cx);
+                }
             }
             UiAction::ToggleChanges => {
                 self.changes_open = !self.changes_open;
@@ -2121,12 +2946,43 @@ impl MainWindow {
                 self.changes_open = false;
                 self.focus_active_terminal(window, cx);
             }
-            UiAction::RefreshDetails => self.sync_sidebar_collector(),
+            UiAction::RefreshDetails => {
+                self.sync_sidebar_collector();
+                if let Some(focused) = self
+                    .projection
+                    .active_space()
+                    .and_then(|s| s.focused_pane.clone())
+                {
+                    self.refresh_terminal_get(focused, cx);
+                }
+            }
             UiAction::InterruptTerminal(addr) => {
                 if let Some(client) = self.client.clone() {
-                    self.tokio.spawn(async move {
-                        let _ = client.terminal_interrupt(&addr, Some(1.0)).await;
-                    });
+                    let rt = self.tokio.clone();
+                    let stamp = self.identity.stamp();
+                    cx.spawn(async move |this, cx| {
+                        let res = rt
+                            .spawn(async move {
+                                client
+                                    .terminal_interrupt_info(&addr, Some(1.0))
+                                    .await
+                                    .map(|r| (addr, r))
+                            })
+                            .await;
+                        if let Ok(Ok((addr, res))) = res {
+                            let _ = this.update(cx, |win, cx| {
+                                if win.identity.check(stamp).is_err() {
+                                    return;
+                                }
+                                win.settings_status = Some(format!(
+                                    "Interrupt {}: {} (key {})",
+                                    addr, res.outcome, res.key
+                                ));
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
                 }
             }
             UiAction::KillTerminal(addr) => {
@@ -2196,6 +3052,15 @@ impl MainWindow {
                     });
                 }
             }
+            UiAction::RestartCoreFresh => {
+                if let Some(client) = self.client.clone() {
+                    let env: BTreeMap<String, String> = std::env::vars().collect();
+                    let env_json = serde_json::json!(env);
+                    self.tokio.spawn(async move {
+                        let _ = client.server_restart(Some(env_json)).await;
+                    });
+                }
+            }
             UiAction::StopCore => {
                 if let Some(client) = self.client.clone() {
                     self.tokio.spawn(async move {
@@ -2203,9 +3068,223 @@ impl MainWindow {
                     });
                 }
             }
+            UiAction::UpdateCore => {
+                if !self.core_runtime.updating {
+                    self.core_runtime.updating = true;
+                    let hc_bin = self.core_target.hc_bin.clone();
+                    let rt = self.tokio.clone();
+                    let stamp = self.identity.stamp();
+                    cx.spawn(async move |this, cx| {
+                        let res = rt
+                            .spawn(async move {
+                                herdr_core_client::discovery::run_hc_update(hc_bin.as_deref()).await
+                            })
+                            .await;
+                        let _ = this.update(cx, |win, cx| {
+                            win.core_runtime.updating = false;
+                            if win.identity.check(stamp).is_err() {
+                                return;
+                            }
+                            match res {
+                                Ok(Ok(val)) => {
+                                    win.settings_status = Some(format!("hc update: {val}"));
+                                    if let Some(c) = win.client.clone() {
+                                        win.refresh_runtime_metadata(c, cx);
+                                    }
+                                }
+                                Ok(Err(e)) => {
+                                    win.settings_status = Some(format!("hc update failed: {e}"));
+                                }
+                                Err(e) => {
+                                    win.settings_status =
+                                        Some(format!("hc update task failed: {e}"));
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            UiAction::InspectApiSchema => {
+                if let Some(client) = self.client.clone() {
+                    let rt = self.tokio.clone();
+                    let stamp = self.identity.stamp();
+                    cx.spawn(async move |this, cx| {
+                        let res = rt.spawn(async move { client.rpc_discover().await }).await;
+                        let _ = this.update(cx, |win, cx| {
+                            if win.identity.check(stamp).is_err() {
+                                return;
+                            }
+                            match res {
+                                Ok(Ok(val)) => {
+                                    let version = val
+                                        .pointer("/info/version")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("unknown")
+                                        .to_owned();
+                                    let mut methods: Vec<String> = val
+                                        .get("methods")
+                                        .and_then(Value::as_array)
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(|m| {
+                                            m.get("name").and_then(Value::as_str).map(str::to_owned)
+                                        })
+                                        .collect();
+                                    methods.sort();
+                                    let method_count = methods.len();
+                                    let raw_json = serde_json::to_string_pretty(&val)
+                                        .unwrap_or_else(|_| val.to_string());
+                                    win.dialog = DialogState {
+                                        kind: Some(DialogKind::ApiSchema {
+                                            version,
+                                            method_count,
+                                            methods,
+                                            raw_json,
+                                        }),
+                                        ..Default::default()
+                                    };
+                                }
+                                Ok(Err(e)) => {
+                                    win.settings_status = Some(format!("rpc.discover failed: {e}"));
+                                }
+                                Err(_) => {}
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            UiAction::SwitchCoreSession { session, socket } => {
+                let session_opt = (!session.trim().is_empty()).then(|| session.trim().to_owned());
+                let socket_opt = socket
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from);
+                let next_target = CoreTarget {
+                    socket: socket_opt,
+                    session: session_opt,
+                    hc_bin: self.core_target.hc_bin.clone(),
+                    connect_only: self.core_target.connect_only,
+                };
+                self.core_target = next_target.clone();
+                self.core_runtime.session = next_target
+                    .session
+                    .clone()
+                    .unwrap_or_else(|| "default".into());
+                self.core_runtime.socket_path = resolve_socket_path(&next_target)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                self.watchers.cancel_all();
+                self.connection = ConnectionState::Connecting;
+                (self.hooks.on_switch_target)(next_target);
+            }
+            UiAction::SaveCoreConfig(cfg) => {
+                let Some(path) = core_config_path() else {
+                    self.settings_status = Some("Cannot determine core config.toml path.".into());
+                    return;
+                };
+                match save_core_config(&path, &cfg) {
+                    Ok(()) => {
+                        self.core_runtime.core_config = cfg;
+                        self.settings_status = Some(format!("Saved {}", path.display()));
+                    }
+                    Err(e) => {
+                        self.settings_status = Some(format!("Failed saving config.toml: {e}"));
+                    }
+                }
+            }
             UiAction::RefreshTemplates | UiAction::RefreshMachines => {
                 if let Some(client) = self.client.clone() {
                     self.refresh_runtime_metadata(client, cx);
+                }
+            }
+            UiAction::OpenEditHcTemplate(name_opt) => {
+                let kind = match name_opt {
+                    Some(name) => {
+                        let Some(dir) = templates_dir() else {
+                            self.settings_status = Some("Cannot determine templates dir.".into());
+                            return;
+                        };
+                        match read_hc_template(&dir, &name) {
+                            Ok(tpl) => DialogKind::EditHcTemplate {
+                                existing_name: Some(tpl.name.clone()),
+                                name: tpl.name,
+                                description: tpl.description,
+                                command: tpl.command,
+                                body: tpl.body,
+                            },
+                            Err(e) => {
+                                self.settings_status =
+                                    Some(format!("Failed reading template: {e}"));
+                                return;
+                            }
+                        }
+                    }
+                    None => DialogKind::EditHcTemplate {
+                        existing_name: None,
+                        name: String::new(),
+                        description: String::new(),
+                        command: String::new(),
+                        body: String::new(),
+                    },
+                };
+                self.handle_ui_action(UiAction::OpenDialog(kind), window, cx);
+            }
+            UiAction::SaveHcTemplate {
+                existing_name,
+                name,
+                description,
+                command,
+                body,
+            } => {
+                let Some(dir) = templates_dir() else {
+                    self.dialog.busy = false;
+                    self.dialog.error = Some("Cannot determine templates dir.".into());
+                    return;
+                };
+                let file = herdr_core_client::HcTemplateFile {
+                    name: name.trim().to_owned(),
+                    description,
+                    command,
+                    body,
+                };
+                match write_hc_template(&dir, &file) {
+                    Ok(path) => {
+                        if let Some(old) = existing_name
+                            && old != file.name
+                        {
+                            let _ = delete_hc_template(&dir, &old);
+                        }
+                        self.dialog = DialogState::default();
+                        self.settings_status = Some(format!("Saved template {}", path.display()));
+                        if let Some(client) = self.client.clone() {
+                            self.refresh_runtime_metadata(client, cx);
+                        }
+                    }
+                    Err(e) => {
+                        self.dialog.busy = false;
+                        self.dialog.error = Some(format!("Failed saving template: {e}"));
+                    }
+                }
+            }
+            UiAction::DeleteHcTemplate(name) => {
+                let Some(dir) = templates_dir() else {
+                    self.settings_status = Some("Cannot determine templates dir.".into());
+                    return;
+                };
+                match delete_hc_template(&dir, &name) {
+                    Ok(()) => {
+                        self.settings_status = Some(format!("Deleted template {name}"));
+                        if let Some(client) = self.client.clone() {
+                            self.refresh_runtime_metadata(client, cx);
+                        }
+                    }
+                    Err(e) => {
+                        self.settings_status = Some(format!("Failed deleting template: {e}"));
+                    }
                 }
             }
             UiAction::LaunchTemplate { name, new_space } => {
@@ -2281,6 +3360,7 @@ impl MainWindow {
                 target,
                 via,
                 session,
+                temporary,
             } => {
                 if let Some(client) = self.client.clone() {
                     let rt = self.tokio.clone();
@@ -2298,7 +3378,7 @@ impl MainWindow {
                                         (!name.trim().is_empty()).then_some(name.as_str()),
                                         session.as_deref().filter(|s| !s.trim().is_empty()),
                                         via_opt.as_deref(),
-                                        false,
+                                        temporary,
                                     )
                                     .await
                             })
@@ -2360,21 +3440,229 @@ impl MainWindow {
                     .detach();
                 }
             }
-            UiAction::CreateNetworkInvite { name: _, ephemeral } => {
+            UiAction::RemoveMachineSshOnly(name) => {
                 if let Some(client) = self.client.clone() {
                     let rt = self.tokio.clone();
                     cx.spawn(async move |this, cx| {
                         let _ = rt
-                            .spawn(async move {
-                                client
-                                    .network_invite_create(false, ephemeral.then_some("1h"))
-                                    .await
-                            })
+                            .spawn(async move { client.machine_rm(&name, true).await })
                             .await;
                         let _ = this.update(cx, |win, cx| {
+                            win.settings_status = Some("Removed SSH override.".into());
                             if let Some(c) = win.client.clone() {
                                 win.refresh_runtime_metadata(c, cx);
                             }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            UiAction::LoginMachine(name) => {
+                self.handle_ui_action(
+                    UiAction::SpawnAgent {
+                        parent: None,
+                        name: Some(format!("login-{name}")),
+                        cwd: String::new(),
+                        machine: Some(name),
+                        template: None,
+                        command: Some("hc login".into()),
+                        env: BTreeMap::new(),
+                        labels: BTreeMap::new(),
+                        keep: false,
+                        rm: true,
+                        outlive_parent: false,
+                        no_notify: true,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            UiAction::UpdateMachineCore(name) => {
+                if let Some(client) = self.client.clone() {
+                    let rt = self.tokio.clone();
+                    let stamp = self.identity.stamp();
+                    cx.spawn(async move |this, cx| {
+                        let res = rt
+                            .spawn(async move {
+                                client
+                                    .machine_exec_params(&ExecParams {
+                                        on: Some(name.clone()),
+                                        argv: vec!["hc".into(), "update".into(), "--json".into()],
+                                        ..Default::default()
+                                    })
+                                    .await
+                                    .map(|r| (name, r))
+                            })
+                            .await;
+                        let _ = this.update(cx, |win, cx| {
+                            if win.identity.check(stamp).is_err() {
+                                return;
+                            }
+                            match res {
+                                Ok(Ok((m, exec))) => {
+                                    let stdout_bytes = exec.stdout_bytes().unwrap_or_default();
+                                    let out = String::from_utf8_lossy(&stdout_bytes).into_owned();
+                                    win.settings_status = Some(format!(
+                                        "Updated {m} (exit {:?}): {}",
+                                        exec.code,
+                                        out.trim()
+                                    ));
+                                    if let Some(c) = win.client.clone() {
+                                        win.refresh_runtime_metadata(c, cx);
+                                    }
+                                }
+                                Ok(Err(e)) => {
+                                    win.settings_status =
+                                        Some(format!("Remote update failed: {e}"));
+                                }
+                                Err(_) => {}
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            UiAction::PullRemoteDoc(machine) => {
+                if let Some(client) = self.client.clone() {
+                    let rt = self.tokio.clone();
+                    let stamp = self.identity.stamp();
+                    cx.spawn(async move |this, cx| {
+                        let res = rt
+                            .spawn(async move {
+                                client
+                                    .doc_get(STATE_DOC, Some(&machine))
+                                    .await
+                                    .map(|d| (machine, d))
+                            })
+                            .await;
+                        let _ = this.update_in(cx, |win, window, cx| {
+                            if win.identity.check(stamp).is_err() {
+                                return;
+                            }
+                            if let Ok(Ok((m, doc_res))) = res {
+                                match WorkspaceDoc::decode(doc_res.version, &doc_res.value) {
+                                    Ok(DocLoad::Found {
+                                        doc: remote_doc, ..
+                                    }) => {
+                                        let (merged, report) =
+                                            merge(&win.doc_base, &win.doc, &remote_doc);
+                                        win.doc = merged.clone();
+                                        win.recompute_projection(window);
+                                        win.reconcile_attachments(window, cx);
+                                        win.persist_doc(merged, cx);
+                                        win.settings_status = Some(format!(
+                                            "Pulled layout from {m} ({})",
+                                            if report.is_clean() {
+                                                "clean"
+                                            } else {
+                                                "merged conflicts"
+                                            }
+                                        ));
+                                    }
+                                    Ok(DocLoad::Absent { .. }) => {
+                                        win.settings_status =
+                                            Some(format!("No workspace doc stored on {m}."));
+                                    }
+                                    Err(e) => {
+                                        win.settings_status =
+                                            Some(format!("Invalid remote doc from {m}: {e}"));
+                                    }
+                                }
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            UiAction::PushRemoteDoc(machine) => {
+                if let Some(client) = self.client.clone() {
+                    let doc_val = self.doc.to_value();
+                    let rt = self.tokio.clone();
+                    let stamp = self.identity.stamp();
+                    cx.spawn(async move |this, cx| {
+                        let res = rt
+                            .spawn(async move {
+                                let existing = client.doc_get(STATE_DOC, Some(&machine)).await.ok();
+                                let ver = existing.map_or(0, |d| d.version);
+                                client
+                                    .doc_set(STATE_DOC, doc_val, ver, Some(&machine))
+                                    .await
+                                    .map(|r| (machine, r))
+                            })
+                            .await;
+                        let _ = this.update(cx, |win, cx| {
+                            if win.identity.check(stamp).is_err() {
+                                return;
+                            }
+                            match res {
+                                Ok(Ok((m, r))) => {
+                                    win.settings_status =
+                                        Some(format!("Pushed layout to {m} (v{})", r.version));
+                                }
+                                Ok(Err(e)) => {
+                                    win.settings_status = Some(format!("Push failed: {e}"));
+                                }
+                                Err(_) => {}
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            UiAction::CreateNetworkInvite {
+                name: _,
+                ephemeral,
+                admin,
+                hidden,
+                inbound,
+                outbound,
+                ttl,
+            } => {
+                if let Some(client) = self.client.clone() {
+                    let rt = self.tokio.clone();
+                    let stamp = self.identity.stamp();
+                    let opts = NetworkInviteCreateOptions {
+                        admin,
+                        hidden,
+                        inbound,
+                        outbound,
+                        ttl: ttl.or_else(|| ephemeral.then(|| "1h".to_owned())),
+                    };
+                    cx.spawn(async move |this, cx| {
+                        let res = rt
+                            .spawn(async move { client.network_invite_create_with(&opts).await })
+                            .await;
+                        let _ = this.update(cx, |win, cx| {
+                            if win.identity.check(stamp).is_err() {
+                                return;
+                            }
+                            match res {
+                                Ok(Ok(inv)) => {
+                                    win.dialog = DialogState {
+                                        kind: Some(DialogKind::NetworkInviteCreated {
+                                            id: inv.id,
+                                            token: inv.token,
+                                            admin: inv.admin,
+                                            expires_at: inv.expires_at,
+                                            qr_svg: inv.qr_svg,
+                                            os_warning: inv.os_warning,
+                                        }),
+                                        ..Default::default()
+                                    };
+                                    if let Some(c) = win.client.clone() {
+                                        win.refresh_runtime_metadata(c, cx);
+                                    }
+                                }
+                                Ok(Err(e)) => {
+                                    win.settings_status =
+                                        Some(format!("Create invite failed: {e}"));
+                                }
+                                Err(_) => {}
+                            }
+                            cx.notify();
                         });
                     })
                     .detach();
@@ -2410,7 +3698,7 @@ impl MainWindow {
                     .detach();
                 }
             }
-            UiAction::StartHostedLogin { name } => {
+            UiAction::StartHostedLogin { name, cloud_url } => {
                 let Some(client) = self.client.clone() else {
                     self.dialog.busy = false;
                     self.dialog.error = Some("Not connected to Herdr.".into());
@@ -2423,7 +3711,7 @@ impl MainWindow {
                         .spawn(async move {
                             start_client
                                 .network_login_start(
-                                    None,
+                                    cloud_url.as_deref(),
                                     (!name.is_empty()).then_some(name.as_str()),
                                 )
                                 .await
@@ -2485,7 +3773,34 @@ impl MainWindow {
                 })
                 .detach();
             }
-            UiAction::SetNetworkRelay { url } => {
+            UiAction::CancelHostedLogin => {
+                if let Some(client) = self.client.clone() {
+                    let rt = self.tokio.clone();
+                    let stamp = self.identity.stamp();
+                    cx.spawn(async move |this, cx| {
+                        let _ = rt
+                            .spawn(async move { client.network_login_cancel().await })
+                            .await;
+                        let _ = this.update(cx, |win, cx| {
+                            if win.identity.check(stamp).is_err() {
+                                return;
+                            }
+                            if matches!(win.dialog.kind, Some(DialogKind::HostedLogin)) {
+                                win.dialog = DialogState::default();
+                            }
+                            win.settings_status = Some("Hosted login cancelled.".into());
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            UiAction::SetNetworkRelay {
+                url,
+                claim_token,
+                qad_port,
+                ca_sha256,
+            } => {
                 let Some(client) = self.client.clone() else {
                     self.dialog.busy = false;
                     self.dialog.error = Some("Not connected to Herdr.".into());
@@ -2497,10 +3812,12 @@ impl MainWindow {
                         .spawn(async move {
                             let relay = herdr_core_client::RelayEndpointView {
                                 url: url.clone(),
-                                qad_port: None,
-                                ca_sha256: None,
+                                qad_port,
+                                ca_sha256,
                             };
-                            client.network_relays(None, &[relay]).await
+                            client
+                                .network_relays(claim_token.as_deref(), &[relay])
+                                .await
                         })
                         .await;
                     let _ = this.update(cx, |win, cx| {
@@ -2643,37 +3960,260 @@ impl MainWindow {
                     .detach();
                 }
             }
+            UiAction::OpenFileEditor { machine, path, cwd } => {
+                if let Some(client) = self.client.clone() {
+                    self.dialog = DialogState {
+                        kind: Some(DialogKind::FileEditor {
+                            machine: machine.clone(),
+                            path: path.clone(),
+                            cwd: cwd.clone(),
+                            content: String::new(),
+                            lines: 0,
+                            loading: true,
+                        }),
+                        ..Default::default()
+                    };
+                    let rt = self.tokio.clone();
+                    let stamp = self.identity.stamp();
+                    cx.spawn(async move |this, cx| {
+                        let res = rt
+                            .spawn(async move {
+                                client
+                                    .file_read(
+                                        &path,
+                                        machine.as_deref(),
+                                        cwd.as_deref(),
+                                        None,
+                                        None,
+                                    )
+                                    .await
+                                    .map(|r| (machine, path, cwd, r))
+                            })
+                            .await;
+                        let _ = this.update(cx, |win, cx| {
+                            if win.identity.check(stamp).is_err() {
+                                return;
+                            }
+                            match res {
+                                Ok(Ok((machine, path, cwd, file))) => {
+                                    let mut extra = BTreeMap::new();
+                                    extra.insert("content".into(), file.text.clone());
+                                    win.dialog = DialogState {
+                                        kind: Some(DialogKind::FileEditor {
+                                            machine,
+                                            path,
+                                            cwd,
+                                            content: file.text,
+                                            lines: file.lines,
+                                            loading: false,
+                                        }),
+                                        extra,
+                                        ..Default::default()
+                                    };
+                                }
+                                Ok(Err(e)) => {
+                                    if let Some(DialogKind::FileEditor { loading, .. }) =
+                                        &mut win.dialog.kind
+                                    {
+                                        *loading = false;
+                                    }
+                                    win.dialog.error = Some(format!("file.read failed: {e}"));
+                                }
+                                Err(_) => {}
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            UiAction::SaveFileWrite {
+                machine,
+                path,
+                cwd,
+                content,
+            } => {
+                if let Some(client) = self.client.clone() {
+                    self.dialog.busy = true;
+                    let rt = self.tokio.clone();
+                    let stamp = self.identity.stamp();
+                    cx.spawn(async move |this, cx| {
+                        let res = rt
+                            .spawn(async move {
+                                client
+                                    .file_write(
+                                        &path,
+                                        content.as_bytes(),
+                                        machine.as_deref(),
+                                        cwd.as_deref(),
+                                    )
+                                    .await
+                            })
+                            .await;
+                        let _ = this.update(cx, |win, cx| {
+                            if win.identity.check(stamp).is_err() {
+                                return;
+                            }
+                            win.dialog.busy = false;
+                            match res {
+                                Ok(Ok(res)) => {
+                                    win.dialog.info =
+                                        Some(format!("Wrote {} ({} bytes)", res.path, res.bytes));
+                                    win.dialog.error = None;
+                                    if win.changes_open {
+                                        win.refresh_changes(cx);
+                                    }
+                                }
+                                Ok(Err(e)) => {
+                                    win.dialog.error = Some(format!("file.write failed: {e}"));
+                                }
+                                Err(_) => {}
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            UiAction::ApplyFileEdit {
+                machine,
+                path,
+                cwd,
+                old,
+                new,
+            } => {
+                if let Some(client) = self.client.clone() {
+                    self.dialog.busy = true;
+                    let rt = self.tokio.clone();
+                    let stamp = self.identity.stamp();
+                    cx.spawn(async move |this, cx| {
+                        let res = rt
+                            .spawn(async move {
+                                let edit = Edit { old, new };
+                                let edit_res = client
+                                    .file_edit(&path, &[edit], machine.as_deref(), cwd.as_deref())
+                                    .await?;
+                                let reread = client
+                                    .file_read(
+                                        &path,
+                                        machine.as_deref(),
+                                        cwd.as_deref(),
+                                        None,
+                                        None,
+                                    )
+                                    .await?;
+                                Ok::<_, herdr_core_client::ClientError>((edit_res, reread))
+                            })
+                            .await;
+                        let _ = this.update(cx, |win, cx| {
+                            if win.identity.check(stamp).is_err() {
+                                return;
+                            }
+                            win.dialog.busy = false;
+                            match res {
+                                Ok(Ok((edit_res, file))) => {
+                                    win.dialog.extra.insert("content".into(), file.text.clone());
+                                    if let Some(DialogKind::FileEditor { content, lines, .. }) =
+                                        &mut win.dialog.kind
+                                    {
+                                        *content = file.text;
+                                        *lines = file.lines;
+                                    }
+                                    win.dialog.info = Some(format!(
+                                        "Edited {} ({} bytes)",
+                                        edit_res.path, edit_res.bytes
+                                    ));
+                                    win.dialog.error = None;
+                                    if win.changes_open {
+                                        win.refresh_changes(cx);
+                                    }
+                                }
+                                Ok(Err(e)) => {
+                                    win.dialog.error = Some(format!("file.edit failed: {e}"));
+                                }
+                                Err(_) => {}
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
             UiAction::OpenDialog(kind) => {
-                let (input, secondary_input) = match &kind {
+                let (input, secondary_input, third_input) = match &kind {
                     DialogKind::RenameWorkspace { current_name, .. }
                     | DialogKind::RenameTab { current_name, .. } => {
-                        (current_name.clone(), String::new())
+                        (current_name.clone(), String::new(), String::new())
                     }
                     DialogKind::RenamePane { current_title, .. } => {
-                        (current_title.clone(), String::new())
+                        (current_title.clone(), String::new(), String::new())
                     }
                     DialogKind::SaveLayoutTemplate { suggested_name } => {
-                        (suggested_name.clone(), String::new())
+                        (suggested_name.clone(), String::new(), String::new())
                     }
-                    DialogKind::NewWorkspace { name, cwd, .. } => (name.clone(), cwd.clone()),
-                    DialogKind::SetNetworkRelay { current } => (current.clone(), String::new()),
+                    DialogKind::NewWorkspace { name, cwd, .. } => {
+                        (name.clone(), cwd.clone(), String::new())
+                    }
+                    DialogKind::SetNetworkRelay { current } => {
+                        (current.clone(), String::new(), String::new())
+                    }
                     DialogKind::DeviceAccess {
                         inbound, outbound, ..
-                    } => (inbound.clone(), outbound.clone()),
-                    _ => (String::new(), String::new()),
+                    } => (inbound.clone(), outbound.clone(), String::new()),
+                    DialogKind::SpawnAgent { cwd, .. } => {
+                        (String::new(), cwd.clone(), String::new())
+                    }
+                    DialogKind::EditHcTemplate {
+                        name,
+                        description,
+                        command,
+                        ..
+                    } => (name.clone(), description.clone(), command.clone()),
+                    _ => (String::new(), String::new(), String::new()),
                 };
+                let mut extra = BTreeMap::new();
+                let mut flags = BTreeMap::new();
+                match &kind {
+                    DialogKind::SpawnAgent {
+                        template, machine, ..
+                    } => {
+                        if let Some(t) = template {
+                            extra.insert("template".into(), t.clone());
+                        }
+                        if let Some(m) = machine {
+                            extra.insert("machine".into(), m.clone());
+                        }
+                    }
+                    DialogKind::SendToTerminal { default_keys, .. } => {
+                        flags.insert("keys_mode".into(), *default_keys);
+                    }
+                    DialogKind::EditHcTemplate { body, .. } => {
+                        extra.insert("body".into(), body.clone());
+                    }
+                    _ => {}
+                }
                 let toggle = matches!(&kind, DialogKind::DeviceAccess { admin: true, .. });
                 self.dialog = DialogState {
                     kind: Some(kind),
                     input,
                     secondary_input,
-                    third_input: String::new(),
+                    third_input,
                     toggle,
                     selected_option: None,
+                    extra,
+                    flags,
                     error: None,
                     info: None,
                     busy: false,
                 };
+            }
+            UiAction::SetDialogExtra { key, value } => {
+                self.dialog.extra.insert(key, value);
+                self.dialog.error = None;
+            }
+            UiAction::SetDialogFlag { key, value } => {
+                self.dialog.flags.insert(key, value);
+                self.dialog.error = None;
             }
             UiAction::CloseDialog => {
                 let pending_login = matches!(self.dialog.kind, Some(DialogKind::HostedLogin));
@@ -2773,6 +4313,7 @@ impl MainWindow {
                 let via = self.dialog.toggle;
                 let session = (!self.dialog.third_input.trim().is_empty())
                     .then(|| self.dialog.third_input.clone());
+                let temporary = self.dialog.flags.get("temporary").copied().unwrap_or(false);
                 self.dialog = DialogState::default();
                 self.handle_ui_action(
                     UiAction::AddMachine {
@@ -2780,6 +4321,7 @@ impl MainWindow {
                         target,
                         via,
                         session,
+                        temporary,
                     },
                     window,
                     cx,
@@ -2788,30 +4330,79 @@ impl MainWindow {
             DialogKind::CreateNetworkInvite => {
                 let name = self.dialog.input.clone();
                 let ephemeral = self.dialog.toggle;
+                let admin = self.dialog.flags.get("admin").copied().unwrap_or(false);
+                let hidden = self.dialog.flags.get("hidden").copied().unwrap_or(false);
+                let inbound = self
+                    .dialog
+                    .extra
+                    .get("inbound")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let outbound = self
+                    .dialog
+                    .extra
+                    .get("outbound")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let ttl = self
+                    .dialog
+                    .extra
+                    .get("ttl")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
                 self.dialog = DialogState::default();
                 self.handle_ui_action(
-                    UiAction::CreateNetworkInvite { name, ephemeral },
+                    UiAction::CreateNetworkInvite {
+                        name,
+                        ephemeral,
+                        admin,
+                        hidden,
+                        inbound,
+                        outbound,
+                        ttl,
+                    },
                     window,
                     cx,
                 );
             }
             DialogKind::HostedLogin => {
                 let name = self.dialog.input.trim().to_owned();
+                let cloud_url = (!self.dialog.secondary_input.trim().is_empty())
+                    .then(|| self.dialog.secondary_input.trim().to_owned());
                 self.dialog.busy = true;
                 self.dialog.error = None;
-                self.handle_ui_action(UiAction::StartHostedLogin { name }, window, cx);
+                self.handle_ui_action(UiAction::StartHostedLogin { name, cloud_url }, window, cx);
             }
             DialogKind::SetNetworkRelay { .. } => {
                 let url = self.dialog.input.trim().to_owned();
+                let claim_token = (!self.dialog.secondary_input.trim().is_empty())
+                    .then(|| self.dialog.secondary_input.trim().to_owned());
+                let qad_port = self.dialog.third_input.trim().parse::<u16>().ok();
+                let ca_sha256 = self
+                    .dialog
+                    .extra
+                    .get("ca_sha256")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
                 self.dialog.busy = true;
                 self.dialog.error = None;
-                self.handle_ui_action(UiAction::SetNetworkRelay { url }, window, cx);
+                self.handle_ui_action(
+                    UiAction::SetNetworkRelay {
+                        url,
+                        claim_token,
+                        qad_port,
+                        ca_sha256,
+                    },
+                    window,
+                    cx,
+                );
             }
             DialogKind::DeviceAccess { machine, .. } => {
                 let inbound = self.dialog.input.trim().to_owned();
                 let outbound = self.dialog.secondary_input.trim().to_owned();
                 let extend = self.dialog.third_input.trim().to_owned();
                 let admin = self.dialog.toggle;
+                let no_expiry = self.dialog.flags.get("no_expiry").copied().unwrap_or(false);
                 self.dialog.busy = true;
                 self.dialog.error = None;
                 self.handle_ui_action(
@@ -2821,12 +4412,191 @@ impl MainWindow {
                         inbound: (!inbound.is_empty()).then_some(inbound),
                         outbound: (!outbound.is_empty()).then_some(outbound),
                         extend: (!extend.is_empty()).then_some(extend),
-                        no_expiry: false,
+                        no_expiry,
                     },
                     window,
                     cx,
                 );
             }
+            DialogKind::SpawnAgent {
+                parent,
+                template: kind_template,
+                machine: kind_machine,
+                ..
+            } => {
+                let name = (!self.dialog.input.trim().is_empty())
+                    .then(|| self.dialog.input.trim().to_owned());
+                let cwd = self.dialog.secondary_input.trim().to_owned();
+                let command = (!self.dialog.third_input.trim().is_empty())
+                    .then(|| self.dialog.third_input.trim().to_owned());
+                let template = self
+                    .dialog
+                    .extra
+                    .get("template")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .or(kind_template);
+                let machine = self
+                    .dialog
+                    .extra
+                    .get("machine")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .or(kind_machine);
+                let env = parse_kv_pairs(
+                    self.dialog
+                        .extra
+                        .get("env")
+                        .map(String::as_str)
+                        .unwrap_or(""),
+                );
+                let labels = parse_kv_pairs(
+                    self.dialog
+                        .extra
+                        .get("labels")
+                        .map(String::as_str)
+                        .unwrap_or(""),
+                );
+                let keep = self.dialog.flags.get("keep").copied().unwrap_or(false);
+                let rm = self.dialog.flags.get("rm").copied().unwrap_or(false);
+                let outlive_parent = self
+                    .dialog
+                    .flags
+                    .get("outlive_parent")
+                    .copied()
+                    .unwrap_or(false);
+                let no_notify = self.dialog.flags.get("no_notify").copied().unwrap_or(false);
+                self.dialog.busy = true;
+                self.dialog.error = None;
+                self.handle_ui_action(
+                    UiAction::SpawnAgent {
+                        parent,
+                        name,
+                        cwd,
+                        machine,
+                        template,
+                        command,
+                        env,
+                        labels,
+                        keep,
+                        rm,
+                        outlive_parent,
+                        no_notify,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            DialogKind::SendToTerminal {
+                address,
+                default_keys,
+                ..
+            } => {
+                let keys_mode = self
+                    .dialog
+                    .flags
+                    .get("keys_mode")
+                    .copied()
+                    .unwrap_or(default_keys);
+                self.dialog.busy = true;
+                self.dialog.error = None;
+                if keys_mode {
+                    let keys: Vec<String> = self
+                        .dialog
+                        .input
+                        .split_whitespace()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    self.handle_ui_action(
+                        UiAction::SendKeysToTerminal { address, keys },
+                        window,
+                        cx,
+                    );
+                } else {
+                    let text = self
+                        .dialog
+                        .extra
+                        .get("message")
+                        .cloned()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| self.dialog.input.clone());
+                    let if_status = (!self.dialog.secondary_input.trim().is_empty())
+                        .then(|| self.dialog.secondary_input.trim().to_owned());
+                    let force = self.dialog.flags.get("force").copied().unwrap_or(false);
+                    let wait = self.dialog.flags.get("wait").copied().unwrap_or(false);
+                    self.handle_ui_action(
+                        UiAction::SendToTerminal {
+                            address,
+                            text,
+                            force,
+                            wait,
+                            if_status,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
+            DialogKind::WatchTerminal { address } => {
+                let output = (!self.dialog.input.trim().is_empty())
+                    .then(|| self.dialog.input.trim().to_owned());
+                let children = (!self.dialog.secondary_input.trim().is_empty())
+                    .then(|| self.dialog.secondary_input.trim().to_owned());
+                let timeout_secs = self.dialog.third_input.trim().parse::<f64>().ok();
+                self.dialog = DialogState::default();
+                self.handle_ui_action(
+                    UiAction::WatchTerminal {
+                        address,
+                        output,
+                        children,
+                        timeout_secs,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            DialogKind::EditLabels { address } => {
+                let key = self.dialog.input.trim().to_owned();
+                let value = self.dialog.secondary_input.trim().to_owned();
+                self.dialog = DialogState::default();
+                self.handle_ui_action(
+                    UiAction::SetTerminalLabel {
+                        address,
+                        key,
+                        value,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            DialogKind::EditHcTemplate {
+                existing_name,
+                body,
+                ..
+            } => {
+                let name = self.dialog.input.trim().to_owned();
+                let description = self.dialog.secondary_input.clone();
+                let command = self.dialog.third_input.trim().to_owned();
+                let tpl_body = self.dialog.extra.get("body").cloned().unwrap_or(body);
+                self.dialog.busy = true;
+                self.dialog.error = None;
+                self.handle_ui_action(
+                    UiAction::SaveHcTemplate {
+                        existing_name,
+                        name,
+                        description,
+                        command,
+                        body: tpl_body,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            DialogKind::TerminalOutput { .. }
+            | DialogKind::NetworkInviteCreated { .. }
+            | DialogKind::FileEditor { .. }
+            | DialogKind::ApiSchema { .. } => {}
         }
     }
 
@@ -2850,6 +4620,8 @@ impl MainWindow {
         let (argv, line) = build_run_command(template.as_deref(), command.as_deref());
         let rt = self.tokio.clone();
         let stamp = self.identity.stamp();
+        let size = self.estimated_initial_size();
+        let display = self.terminal_display();
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
@@ -2859,6 +4631,8 @@ impl MainWindow {
                             line,
                             cwd,
                             on: machine,
+                            size: Some(size),
+                            display: Some(display),
                             ..Default::default()
                         })
                         .await
@@ -2917,6 +4691,8 @@ impl MainWindow {
         let cwd = self.active_repo_dir();
         let rt = self.tokio.clone();
         let stamp = self.identity.stamp();
+        let size = self.estimated_initial_size();
+        let display = self.terminal_display();
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
@@ -2924,6 +4700,8 @@ impl MainWindow {
                         .terminal_run(&RunParams {
                             cwd,
                             on: machine,
+                            size: Some(size),
+                            display: Some(display),
                             ..Default::default()
                         })
                         .await
@@ -2963,6 +4741,8 @@ impl MainWindow {
         };
         let rt = self.tokio.clone();
         let stamp = self.identity.stamp();
+        let size = self.estimated_initial_size();
+        let display = self.terminal_display();
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
@@ -2970,6 +4750,8 @@ impl MainWindow {
                         .terminal_run(&RunParams {
                             cwd,
                             on: machine.clone(),
+                            size: Some(size),
+                            display: Some(display),
                             ..Default::default()
                         })
                         .await
@@ -3070,6 +4852,88 @@ impl MainWindow {
             ),
             "reconnect" => self.handle_ui_action(UiAction::ReconnectCore, window, cx),
             "open_plain" => (self.hooks.on_open_plain)(cx),
+            "spawn_agent" => self.handle_ui_action(
+                UiAction::OpenDialog(DialogKind::SpawnAgent {
+                    parent: None,
+                    template: None,
+                    machine: self.active_repo_target().and_then(|(m, _)| m),
+                    cwd: self.active_repo_dir().unwrap_or_default(),
+                }),
+                window,
+                cx,
+            ),
+            "send_to_terminal" => {
+                if let Some(pane) = self
+                    .projection
+                    .active_space()
+                    .and_then(|s| s.focused_pane.clone())
+                {
+                    let is_blocked = self
+                        .snapshot
+                        .terminal(&pane)
+                        .and_then(Terminal::program_state)
+                        .is_some_and(|st| st == herdr_workspace::status::ProgramState::Blocked);
+                    self.handle_ui_action(
+                        UiAction::OpenDialog(DialogKind::SendToTerminal {
+                            address: pane,
+                            is_blocked,
+                            default_keys: false,
+                        }),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            "watch_terminal" => {
+                if let Some(pane) = self
+                    .projection
+                    .active_space()
+                    .and_then(|s| s.focused_pane.clone())
+                {
+                    self.handle_ui_action(
+                        UiAction::OpenDialog(DialogKind::WatchTerminal { address: pane }),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            "view_output" => {
+                if let Some(pane) = self
+                    .projection
+                    .active_space()
+                    .and_then(|s| s.focused_pane.clone())
+                {
+                    self.handle_ui_action(
+                        UiAction::ReadTerminalOutput {
+                            address: pane,
+                            lines: 2000,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
+            "toggle_observe" => {
+                if let Some(pane) = self
+                    .projection
+                    .active_space()
+                    .and_then(|s| s.focused_pane.clone())
+                {
+                    self.handle_ui_action(UiAction::ToggleObservePane(pane), window, cx);
+                }
+            }
+            "edit_scrollback" => {
+                if let Some(pane) = self
+                    .projection
+                    .active_space()
+                    .and_then(|s| s.focused_pane.clone())
+                {
+                    self.handle_ui_action(UiAction::EditScrollback(pane), window, cx);
+                }
+            }
+            "inspect_schema" => self.handle_ui_action(UiAction::InspectApiSchema, window, cx),
+            "update_core" => self.handle_ui_action(UiAction::UpdateCore, window, cx),
+            "restart_core_fresh" => self.handle_ui_action(UiAction::RestartCoreFresh, window, cx),
             _ => {}
         }
     }
@@ -3201,6 +5065,78 @@ impl MainWindow {
                 subtitle: "Single-terminal window without sidebar".into(),
                 shortcut: String::new(),
                 keywords: "plain".into(),
+            },
+            PaletteItem {
+                id: "spawn_agent".into(),
+                title: "Spawn Agent / Terminal…".into(),
+                category: "Agents".into(),
+                subtitle: "Launch a child agent or labeled terminal".into(),
+                shortcut: String::new(),
+                keywords: "agent run template keep".into(),
+            },
+            PaletteItem {
+                id: "send_to_terminal".into(),
+                title: "Send Message or Keys…".into(),
+                category: "Terminal".into(),
+                subtitle: "Send prompt text or keystrokes to focused terminal".into(),
+                shortcut: String::new(),
+                keywords: "send keys prompt".into(),
+            },
+            PaletteItem {
+                id: "watch_terminal".into(),
+                title: "Watch Terminal Output / Exit…".into(),
+                category: "Agents".into(),
+                subtitle: "Wait for output regex or completion via terminal.wait".into(),
+                shortcut: String::new(),
+                keywords: "wait watch regex children".into(),
+            },
+            PaletteItem {
+                id: "view_output".into(),
+                title: "View Terminal Output History…".into(),
+                category: "Terminal".into(),
+                subtitle: "Read full scrollback output via terminal.read".into(),
+                shortcut: String::new(),
+                keywords: "read scrollback log".into(),
+            },
+            PaletteItem {
+                id: "toggle_observe".into(),
+                title: "Toggle Observer Mode on Focused Pane".into(),
+                category: "Terminal".into(),
+                subtitle: "Attach read-only without stealing size control".into(),
+                shortcut: String::new(),
+                keywords: "observe readonly".into(),
+            },
+            PaletteItem {
+                id: "edit_scrollback".into(),
+                title: "Edit Focused Scrollback in Editor".into(),
+                category: "Terminal".into(),
+                subtitle: "Open scrollback in $VISUAL / $EDITOR".into(),
+                shortcut: shortcut("edit_scrollback"),
+                keywords: "scrollback editor".into(),
+            },
+            PaletteItem {
+                id: "inspect_schema".into(),
+                title: "Inspect Core API Schema (OpenRPC)…".into(),
+                category: "Core".into(),
+                subtitle: "Browse live methods exposed by herdr-core".into(),
+                shortcut: String::new(),
+                keywords: "rpc discover schema".into(),
+            },
+            PaletteItem {
+                id: "update_core".into(),
+                title: "Update herdr-core (hc update)".into(),
+                category: "Core".into(),
+                subtitle: "Run hc update --json for the local core".into(),
+                shortcut: String::new(),
+                keywords: "upgrade hc".into(),
+            },
+            PaletteItem {
+                id: "restart_core_fresh".into(),
+                title: "Restart Core with Fresh Environment".into(),
+                category: "Core".into(),
+                subtitle: "Pass current app environment to server.restart".into(),
+                shortcut: String::new(),
+                keywords: "restart env".into(),
             },
         ];
         for space in &self.projection.spaces {
@@ -3563,21 +5499,35 @@ impl MainWindow {
                 .projection
                 .active_space()
                 .and_then(|s| s.focused_pane.clone())
-            && let Some(client) = self.client.clone()
         {
             let bytes = if result.send == [2, 2] {
                 vec![2]
             } else {
                 result.send
             };
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            self.tokio.spawn(async move {
-                let _ = client.terminal_send(&pane, &text, false, true).await;
-            });
+            if let Some(tv) = self.panes.get(&pane)
+                && !tv.read(cx).is_observing()
+            {
+                tv.update(cx, |v, _| v.write_raw(&bytes));
+            } else if let Some(client) = self.client.clone() {
+                let keys = vec![String::from_utf8_lossy(&bytes).into_owned()];
+                self.tokio.spawn(async move {
+                    let _ = client.terminal_keys(&pane, &keys).await;
+                });
+            }
         }
         match result.action.as_str() {
             "zoom" => self.handle_ui_action(UiAction::ToggleZoom(None), window, cx),
             "copy_mode" => self.handle_ui_action(UiAction::EnterCopyMode(None), window, cx),
+            "edit_scrollback" => {
+                if let Some(pane) = self
+                    .projection
+                    .active_space()
+                    .and_then(|s| s.focused_pane.clone())
+                {
+                    self.handle_ui_action(UiAction::EditScrollback(pane), window, cx);
+                }
+            }
             "settings" => self.handle_ui_action(
                 UiAction::OpenSettings(SettingsSection::Appearance),
                 window,
@@ -3852,20 +5802,64 @@ impl Render for MainWindow {
                 let meta = active_space
                     .as_ref()
                     .and_then(|s| s.panes.iter().find(|p| p.address == pr.pane_id));
+                let term = self.snapshot.terminal(&pr.pane_id);
                 let terminal = meta.and_then(|m| self.panes.get(&m.address)).cloned();
+                let observing = terminal.as_ref().map_or_else(
+                    || self.observed_panes.contains(&pr.pane_id),
+                    |tv| tv.read(cx).is_observing(),
+                );
+                let (leads_size, grid_cols, grid_rows) = terminal.as_ref().map_or_else(
+                    || {
+                        (
+                            !observing,
+                            term.map_or(80, |t| t.cols),
+                            term.map_or(24, |t| t.rows),
+                        )
+                    },
+                    |tv| {
+                        let sc = tv.read(cx).size_control();
+                        (sc.leads, sc.cols, sc.rows)
+                    },
+                );
+                let is_live = meta.is_some_and(|m| m.is_live);
+                let exit_summary = (!is_live).then(|| {
+                    match (
+                        term.and_then(|t| t.exit_code),
+                        term.and_then(|t| t.signal),
+                        term.and_then(|t| t.reason.as_deref()),
+                    ) {
+                        (Some(code), _, _) => format!("Exited with status {code}"),
+                        (_, Some(sig), _) => format!("Terminated by signal {sig}"),
+                        (_, _, Some(reason)) => format!("Finished ({reason})"),
+                        _ => "Terminal has exited".to_owned(),
+                    }
+                });
                 PaneViewCard {
                     pane_id: pr.pane_id.clone(),
-                    rect: pr,
+                    rect: pr.clone(),
                     title: meta.map_or_else(|| "Terminal".into(), |m| m.title.clone()),
                     agent_name: meta.and_then(|m| m.agent_name.clone()),
                     program_state: meta.and_then(|m| m.program_state.clone()),
                     status_kind: meta.and_then(|m| m.status_kind.clone()),
                     status_msg: meta.map_or_else(String::new, |m| m.status_msg.clone()),
+                    progress: meta.and_then(|m| m.progress),
+                    turn: meta.map_or(0, |m| m.turn),
+                    first_message_error: meta.and_then(|m| m.first_message_error.clone()),
+                    keep: meta.is_some_and(|m| m.keep),
                     cwd: meta.map_or_else(String::new, |m| m.cwd.clone()),
-                    is_live: meta.is_some_and(|m| m.is_live),
+                    is_live,
                     is_focused: meta.is_some_and(|m| m.is_focused),
                     is_zoomed: meta.is_some_and(|m| m.is_zoomed),
                     unread: meta.is_some_and(|m| m.unread),
+                    observing,
+                    leads_size,
+                    grid_cols,
+                    grid_rows,
+                    recovering_reason: self.recovering_panes.get(&pr.pane_id).cloned(),
+                    finished_output: (!is_live)
+                        .then(|| self.terminal_outputs.get(&pr.pane_id).cloned())
+                        .flatten(),
+                    exit_summary,
                     terminal,
                 }
             })
@@ -3895,6 +5889,9 @@ impl Render for MainWindow {
             machines: self.machines.clone(),
             selected_agent: self.selected_agent.clone(),
             connection: self.connection.clone(),
+            finished_terminals: self.finished_terminals.clone(),
+            hidden_finished: self.hidden_finished,
+            finished_expanded: self.finished_expanded,
         };
         let tabbar_props = TabBarProps {
             theme: self.theme.clone(),
@@ -3922,6 +5919,10 @@ impl Render for MainWindow {
             splits,
             is_zoomed,
             resize_mode: self.prefix.resize,
+            connecting: matches!(
+                self.connection,
+                ConnectionState::Connecting | ConnectionState::Reconnecting { .. }
+            ),
             empty_message: matches!(self.connection, ConnectionState::Connected { .. })
                 .then_some("No terminals in this workspace yet — click New Terminal to start.")
                 .or(Some("Connecting to herdr-core (hc)..."))
@@ -3930,6 +5931,7 @@ impl Render for MainWindow {
         let changes_props = ChangesProps {
             theme: self.theme.clone(),
             open: self.changes_open && !self.zen_mode,
+            repo_machine: self.changes_machine.clone(),
             repo_dir: self.changes_repo.clone(),
             loading: self.changes_loading,
             error: self.changes_error.clone(),
@@ -3956,11 +5958,13 @@ impl Render for MainWindow {
                 .and_then(|id| self.sidebar_entries.get(id))
                 .cloned(),
             core_info: self.snapshot.core().cloned(),
+            watchers: self.watchers.list(),
         };
         let reminders_props = RemindersProps {
             theme: self.theme.clone(),
             open: self.reminders_open && !self.zen_mode,
             items: self.reminders.clone(),
+            watchers: self.watchers.list(),
         };
         let shortcuts_props = ShortcutPanelProps {
             theme: self.theme.clone(),
@@ -4448,17 +6452,26 @@ impl PlainWindow {
         let rt = self.tokio.clone();
         let cwd = (!self.cwd.is_empty()).then(|| self.cwd.clone());
         let settings = self.settings.clone();
-        let colors = TerminalColors::from_herdr(if self.theme.is_dark {
+        let theme_colors = if self.theme.is_dark {
             &self.themes.dark
         } else {
             &self.themes.light
-        });
+        };
+        let hex = |c: herdr_design::Color| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
+        let display = Display {
+            fg: Some(hex(theme_colors.colors.text)),
+            bg: Some(hex(theme_colors.colors.content)),
+            ..Default::default()
+        };
+        let colors = TerminalColors::from_herdr(theme_colors);
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
                     let rec = client
                         .terminal_run(&RunParams {
                             cwd,
+                            size: Some(InitialSize { cols: 80, rows: 24 }),
+                            display: Some(display.clone()),
                             ..Default::default()
                         })
                         .await?;
@@ -4472,7 +6485,7 @@ impl PlainWindow {
                             resize_notifications: true,
                             size_control: true,
                             resumed: false,
-                            display: None,
+                            display: Some(display),
                             caller: None,
                         })
                         .await?;
@@ -4630,6 +6643,20 @@ fn convert_machine_view(mv: MachineView) -> MachineInfo {
         since_ms: mv.since_ms,
         why: mv.why,
     }
+}
+
+fn parse_kv_pairs(raw: &str) -> BTreeMap<String, String> {
+    raw.split(',')
+        .filter_map(|item| {
+            let (k, v) = item.split_once('=')?;
+            let key = k.trim();
+            if key.is_empty() {
+                None
+            } else {
+                Some((key.to_owned(), v.trim().to_owned()))
+            }
+        })
+        .collect()
 }
 
 fn build_run_command(

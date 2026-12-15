@@ -4,6 +4,7 @@ use crate::{
     state::{ConnectionState, PlainProps, UiAction, UiCommandSink},
 };
 use gpui::{AnyElement, App, Window, div, prelude::*, px};
+use herdr_design::Icon;
 
 fn connection_message(connection: &ConnectionState) -> Option<String> {
     match connection {
@@ -83,11 +84,24 @@ pub fn render(
                 )),
         )
         .when_some(connection_message(&props.connection), |el, message| {
+            let connecting = matches!(
+                props.connection,
+                ConnectionState::Connecting | ConnectionState::Reconnecting { .. }
+            );
+            let leading = if connecting {
+                crate::motion::spinner(theme.palette.warning, px(14.)).into_any_element()
+            } else {
+                Icon::Plug
+                    .svg(theme.palette.warning)
+                    .size(px(14.))
+                    .into_any_element()
+            };
             el.child(
                 row()
                     .px_3()
                     .py_2()
                     .bg(theme.palette.warning.alpha(0.12).to_rgba())
+                    .child(leading)
                     .child(muted(theme, message).flex_1())
                     .child(button(
                         "plain-reconnect",
@@ -114,6 +128,9 @@ pub fn render(
                 .flex_1()
                 .items_center()
                 .justify_center()
+                .when(props.is_live, |d| {
+                    d.child(crate::motion::spinner(theme.palette.secondary, px(20.)))
+                })
                 .child(heading(if props.is_live {
                     "Attaching terminal…"
                 } else {

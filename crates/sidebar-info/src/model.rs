@@ -18,6 +18,8 @@ pub struct PaneSource {
 pub struct WorkspaceSource {
     pub id: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
     pub panes: Vec<PaneSource>,
 }
 
@@ -49,6 +51,7 @@ pub struct TabSnapshot {
 pub struct WorkspaceSnapshot {
     pub id: String,
     pub checkout_path: String,
+    pub machine: Option<String>,
     pub tabs: Vec<TabSnapshot>,
 }
 
@@ -136,6 +139,7 @@ pub fn build_source(snapshot: &PublishedSnapshot) -> Source {
         let mut item = WorkspaceSource {
             id: workspace.id.clone(),
             path: workspace.checkout_path.clone(),
+            machine: workspace.machine.clone(),
             panes: Vec::new(),
         };
         for tab in &workspace.tabs {

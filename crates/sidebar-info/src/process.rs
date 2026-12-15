@@ -1,7 +1,9 @@
 //! Process identity is checked across two snapshots before attributing sockets.
+#[cfg(test)]
+use crate::command::{CommandRunner, local_machine_runner};
 use crate::{
     PaneSource, Source,
-    command::{BoxFuture, CommandError, CommandOutput, CommandRunner},
+    command::{BoxFuture, CommandError, CommandOutput, MachineCommandRunner},
     directories::{workspace_directories, workspace_for_directory},
 };
 use std::{
@@ -113,6 +115,47 @@ fn parse_working_directories(data: &[u8]) -> io::Result<BTreeMap<u32, String>> {
     }
     Ok(paths)
 }
+pub(crate) fn parse_ss_listeners(data: &[u8]) -> BTreeMap<u32, Vec<u16>> {
+    let mut listeners = BTreeMap::<u32, Vec<u16>>::new();
+    let Ok(raw) = std::str::from_utf8(data) else {
+        return listeners;
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("State") || trimmed.starts_with("Netid") {
+            continue;
+        }
+        let pids = extract_ss_pids(trimmed);
+        if pids.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = trimmed.split_whitespace().collect();
+        // `ss -tlnp` columns: State Recv-Q Send-Q Local Address:Port Peer Address:Port Process
+        // Or with -H: still State Recv-Q Send-Q Local Peer Process
+        let port = fields
+            .get(3)
+            .and_then(|addr| addr.rsplit_once(':'))
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+            .filter(|&p| p > 0);
+        if let Some(port) = port {
+            for pid in pids {
+                listeners.entry(pid).or_default().push(port);
+            }
+        }
+    }
+    listeners
+}
+
+fn extract_ss_pids(line: &str) -> Vec<u32> {
+    line.split("pid=")
+        .skip(1)
+        .filter_map(|rest| {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u32>().ok().filter(|&n| n > 0)
+        })
+        .collect()
+}
+
 pub(crate) fn descends_from(mut pid: u32, root: u32, processes: &Processes) -> bool {
     let mut seen = BTreeSet::new();
     while pid > 0 && seen.insert(pid) {
@@ -233,11 +276,23 @@ impl PortCollector {
         );
         (pid, true)
     }
+    #[cfg(test)]
     pub async fn collect(
         &mut self,
         source: &Source,
         repo_roots: &BTreeMap<String, String>,
         run: &CommandRunner,
+        info: &ProcessInfo,
+    ) -> (Ports, Known) {
+        self.collect_on(source, repo_roots, &local_machine_runner(run.clone()), info)
+            .await
+    }
+
+    pub async fn collect_on(
+        &mut self,
+        source: &Source,
+        repo_roots: &BTreeMap<String, String>,
+        run: &MachineCommandRunner,
         info: &ProcessInfo,
     ) -> (Ports, Known) {
         let active: BTreeSet<_> = source
@@ -250,9 +305,42 @@ impl PortCollector {
             })
             .collect();
         self.roots.retain(|key, _| active.contains(key));
+
+        let mut by_machine: BTreeMap<Option<String>, Vec<crate::WorkspaceSource>> = BTreeMap::new();
+        for w in &source.workspaces {
+            by_machine
+                .entry(w.machine.clone())
+                .or_default()
+                .push(w.clone());
+        }
+
         let mut ports = Ports::new();
         let mut known = Known::new();
-        let (out, complete) = output(run("ps", &["-axo", "pid=,ppid=,lstart="]).await);
+        for (machine, workspaces) in by_machine {
+            let group_source = Source {
+                target_id: source.target_id,
+                workspaces,
+            };
+            let (m_ports, m_known) = self
+                .collect_machine_group(machine.as_deref(), &group_source, repo_roots, run, info)
+                .await;
+            ports.extend(m_ports);
+            known.extend(m_known);
+        }
+        (ports, known)
+    }
+
+    async fn collect_machine_group(
+        &mut self,
+        machine: Option<&str>,
+        source: &Source,
+        repo_roots: &BTreeMap<String, String>,
+        run: &MachineCommandRunner,
+        info: &ProcessInfo,
+    ) -> (Ports, Known) {
+        let mut ports = Ports::new();
+        let mut known = Known::new();
+        let (out, complete) = output(run(machine, "ps", &["-axo", "pid=,ppid=,lstart="]).await);
         let Ok(before) = parse_processes(&out.data) else {
             return (ports, known);
         };
@@ -274,17 +362,34 @@ impl PortCollector {
                 }
             }
         }
-        let (out, complete) =
-            output(run("lsof", &["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fpn"]).await);
+        let (out, complete) = output(
+            run(
+                machine,
+                "lsof",
+                &["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fpn"],
+            )
+            .await,
+        );
         let listeners_complete =
             complete || (out.code == 1 && !out.diagnostic && out.data.is_empty());
-        if !listeners_complete && out.data.is_empty() {
-            return (ports, Known::new());
-        }
-        let Ok(listeners) = parse_listeners(&out.data) else {
-            return (ports, Known::new());
+        let (listeners, listeners_complete) = if !listeners_complete && out.data.is_empty() {
+            if machine.is_some() {
+                let (ss_out, ss_ok) = output(run(machine, "ss", &["-tlnp"]).await);
+                if ss_ok || !ss_out.data.is_empty() {
+                    (parse_ss_listeners(&ss_out.data), ss_ok)
+                } else {
+                    return (ports, Known::new());
+                }
+            } else {
+                return (ports, Known::new());
+            }
+        } else {
+            let Ok(parsed) = parse_listeners(&out.data) else {
+                return (ports, Known::new());
+            };
+            (parsed, listeners_complete)
         };
-        let (cwds, cwd_known) = if listeners.is_empty() {
+        let (cwds, cwd_known) = if listeners.is_empty() || machine.is_some() {
             (BTreeMap::new(), true)
         } else if listeners.len() > 4096 {
             (BTreeMap::new(), false)
@@ -295,7 +400,7 @@ impl PortCollector {
                 .collect::<Vec<_>>()
                 .join(",");
             let (out, complete) =
-                output(run("lsof", &["-a", "-p", &pids, "-d", "cwd", "-Fpn"]).await);
+                output(run(machine, "lsof", &["-a", "-p", &pids, "-d", "cwd", "-Fpn"]).await);
             match parse_working_directories(&out.data) {
                 Ok(paths) => {
                     let all = listeners.keys().all(|pid| paths.contains_key(pid));
@@ -304,7 +409,7 @@ impl PortCollector {
                 Err(_) => (BTreeMap::new(), false),
             }
         };
-        let (out, complete) = output(run("ps", &["-axo", "pid=,ppid=,lstart="]).await);
+        let (out, complete) = output(run(machine, "ps", &["-axo", "pid=,ppid=,lstart="]).await);
         if !complete {
             return (ports, Known::new());
         }
@@ -330,19 +435,20 @@ impl PortCollector {
                 }
             }
         }
-        let candidates = workspace_directories(source, repo_roots).await;
-        for (&pid, values) in &listeners {
-            let owned = roots
-                .values()
-                .flatten()
-                .any(|&root| descends_from(pid, root, &before) || descends_from(pid, root, &after));
-            if owned || !before.contains_key(&pid) || before.get(&pid) != after.get(&pid) {
-                continue;
-            }
-            if let Some(cwd) = cwds.get(&pid)
-                && let Some(id) = workspace_for_directory(cwd, &candidates).await
-            {
-                ports.entry(id).or_default().extend(values);
+        if machine.is_none() {
+            let candidates = workspace_directories(source, repo_roots).await;
+            for (&pid, values) in &listeners {
+                let owned = roots.values().flatten().any(|&root| {
+                    descends_from(pid, root, &before) || descends_from(pid, root, &after)
+                });
+                if owned || !before.contains_key(&pid) || before.get(&pid) != after.get(&pid) {
+                    continue;
+                }
+                if let Some(cwd) = cwds.get(&pid)
+                    && let Some(id) = workspace_for_directory(cwd, &candidates).await
+                {
+                    ports.entry(id).or_default().extend(values);
+                }
             }
         }
         for w in &source.workspaces {

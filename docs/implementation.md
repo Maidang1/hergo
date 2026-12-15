@@ -120,7 +120,7 @@ flowchart TD
 
 `CoreClient::from_stream` 完成握手并暴露 `hello_info()`；`call`/`call_raw` 按 `id` 关联响应；错配、协议错误、`RpcError` 与 `ClientError::is_conflict()`（文档乐观并发冲突）分别处理。通道容量：attach 通道 256，事件通道 512（`ATTACH_CHANNEL_CAP` / `EVENT_CHANNEL_CAP`）。`ConnectionEpochs` 生成单调 epoch；`closed_watch()` 通知连接终止；`wait_terminal_cancellable` 提供可取消的等待。
 
-RPC 覆盖：`server.status/stop/restart`、`templates.list`、`terminal.list/get/run/kill/rm/keep/label/read/send/keys/interrupt/attach/wait`、`events.subscribe`、`doc.get/doc.set`（含 `doc_update_with_retry`）、`machine.list/add/connect/rename/rm/exec`、`network.status/invite_*/leave`。
+RPC 覆盖：`server.status/stop/restart`（含全新环境重启与 `hc update` / `CoreConfig` / 会话切换）、`templates.list`（及 `~/.config/herdr-core/templates/*.md` 增删改）、`terminal.list/get/run/kill/rm/keep/label/read/send/keys/interrupt/put/attach/wait`（含观察者模式、尺寸控制、`keep`+`lost`+`restarted` 就地恢复、外部文件拖拽上传、可取消 `terminal.wait` 监视器）、`events.subscribe`（含 `children_of`）、`doc.get/doc.set`（含 `doc_update_with_retry` 与远端拉推同步）、`machine.list/add/connect/rename/rm/exec/access/block`（含远端 git diff 与侧栏信息适配器）、`network.status/invite_*/leave/login_*/relays`、`file.read/write/edit` 与 `rpc.discover`。
 
 ### 4.3 订阅与折叠
 
@@ -135,7 +135,7 @@ RPC 覆盖：`server.status/stop/restart`、`templates.list`、`terminal.list/ge
 1. 生成 `ConnectionEpochs` 的新 epoch，`CoreClient::connect(target, epoch)`；
 2. `events_subscribe` 并把事件转发到 UI；
 3. 以 `SupervisorEvent::{Connecting, Connected{epoch, client, version, snapshot_value}, SubscriptionEvent, Disconnected{epoch, reason}}` 通知窗口；
-4. 断开后从 250ms 起翻倍退避、上限 5s 重连（`ReconnectCore`、`RestartCore` 通过触发通道立即介入）。
+4. 断开后从 250ms 起翻倍退避、上限 5s 重连（`ReconnectCore`、`RestartCore`、`SwitchCoreSession` 通过命令通道触发重连或热切会话/Socket）。
 
 窗口侧 `ConnectionState::{Connecting, Connected, Reconnecting, Offline}` 只影响标题栏与依赖权威状态的动作可用性：状态通道断开时保留最后一份列表并标 stale，**不** 终止仍在工作的终端 attach。
 

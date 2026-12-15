@@ -1,7 +1,7 @@
 use super::{Field, button, card, column, heading, muted, property, row, text_field};
 use crate::state::{DialogKind, SettingsProps, UiAction, UiCommandSink, emit};
 use gpui::{AnyElement, App, Window, prelude::*};
-use herdr_workspace::machine::MachineInfo;
+use herdr_workspace::machine::{MachineInfo, MachineState};
 
 fn connection_label(machine: &MachineInfo) -> String {
     let transport = if machine.network {
@@ -57,14 +57,18 @@ pub fn render(
             )),
     );
     if props.machines.is_empty() {
-        machines = machines.child(muted(
-            theme,
-            if props.busy {
-                "Loading machines…"
-            } else {
-                "No machines added. Connect an SSH host or add a --via command."
-            },
-        ));
+        if props.busy {
+            machines = machines.child(crate::motion::loading_row(
+                theme.palette.secondary,
+                theme.palette.secondary,
+                "Loading machines…",
+            ));
+        } else {
+            machines = machines.child(muted(
+                theme,
+                "No machines added. Connect an SSH host or add a --via command.",
+            ));
+        }
     }
     for machine in &props.machines {
         let draft = window.use_keyed_state(
@@ -111,70 +115,167 @@ pub fn render(
         );
         let new_name = draft.read(cx).trim().to_owned();
         let can_rename = !props.busy && valid_name(&new_name) && new_name != machine.name;
+        let machine_state = MachineState::parse(&machine.state);
+        let needs_login = matches!(machine_state, MachineState::NeedsLogin);
+        let needs_update = matches!(machine_state, MachineState::NeedsUpdate);
+        let mut machine_card = card(theme)
+            .child(heading(machine.name.clone()))
+            .child(muted(theme, connection_label(machine)))
+            .child(property(
+                theme,
+                "Host / core version",
+                format!("{} · {}", machine.host, machine.version),
+            ))
+            .child(property(
+                theme,
+                "Session",
+                machine.session.clone().unwrap_or_else(|| "Default".into()),
+            ))
+            .when_some(machine.shadows_network.clone(), |el, member| {
+                el.child(
+                    muted(theme, format!("Shadows network member: {member}"))
+                        .text_color(theme.palette.warning),
+                )
+            })
+            .when_some(machine.since_ms, |el, since| {
+                el.child(property(theme, "Offline since (ms)", since.to_string()))
+            })
+            .when_some(machine.why.clone(), |el, why| {
+                el.child(muted(theme, why).text_color(theme.palette.warning))
+            });
+        if machine.keeps_running_after_logout == Some(false) {
+            machine_card = machine_card.child(
+                muted(
+                    theme,
+                    "Warning: remote user linger disabled; background core stops on logout.",
+                )
+                .text_color(theme.palette.warning),
+            );
+            if let Some(user) = &machine.logout_linger_user {
+                let cmd = format!("sudo loginctl enable-linger -- {user}");
+                machine_card =
+                    machine_card.child(row().child(muted(theme, cmd.clone())).child(button(
+                        format!("machine-linger-copy-{}", machine.name),
+                        "Copy command",
+                        theme,
+                        sink,
+                        UiAction::CopyText(cmd),
+                        true,
+                    )));
+            }
+        }
+        let mut actions_row = row()
+            .flex_wrap()
+            .child(button(
+                format!("machine-connect-{}", machine.name),
+                if machine.is_connected() {
+                    "Reconnect"
+                } else {
+                    "Connect"
+                },
+                theme,
+                sink,
+                UiAction::ConnectMachine(machine.name.clone()),
+                !props.busy,
+            ))
+            .child(button(
+                format!("machine-rename-{}", machine.name),
+                "Rename",
+                theme,
+                sink,
+                UiAction::RenameMachine {
+                    old_name: machine.name.clone(),
+                    new_name,
+                },
+                can_rename,
+            ))
+            .child(button(
+                format!("machine-pull-doc-{}", machine.name),
+                "Pull layout",
+                theme,
+                sink,
+                UiAction::PullRemoteDoc(machine.name.clone()),
+                !props.busy && machine.is_connected(),
+            ))
+            .child(button(
+                format!("machine-push-doc-{}", machine.name),
+                "Push layout",
+                theme,
+                sink,
+                UiAction::PushRemoteDoc(machine.name.clone()),
+                !props.busy && machine.is_connected(),
+            ));
+        if needs_login {
+            actions_row = actions_row.child(button(
+                format!("machine-login-{}", machine.name),
+                "Login…",
+                theme,
+                sink,
+                UiAction::LoginMachine(machine.name.clone()),
+                !props.busy,
+            ));
+        }
+        if needs_update {
+            actions_row = actions_row.child(button(
+                format!("machine-update-{}", machine.name),
+                "Update core",
+                theme,
+                sink,
+                UiAction::UpdateMachineCore(machine.name.clone()),
+                !props.busy,
+            ));
+        }
+        if machine.shadows_network.is_some() {
+            actions_row = actions_row.child(button(
+                format!("machine-rm-ssh-{}", machine.name),
+                "Remove SSH only",
+                theme,
+                sink,
+                UiAction::RemoveMachineSshOnly(machine.name.clone()),
+                !props.busy,
+            ));
+        }
+        actions_row = actions_row.child(button(
+            format!("machine-remove-{}", machine.name),
+            "Remove",
+            theme,
+            sink,
+            UiAction::RemoveMachine(machine.name.clone()),
+            !props.busy,
+        ));
         machines = machines.child(
-            card(theme)
-                .child(heading(machine.name.clone()))
-                .child(muted(theme, connection_label(machine)))
-                .child(property(
-                    theme,
-                    "Host / core version",
-                    format!("{} · {}", machine.host, machine.version),
-                ))
-                .child(property(
-                    theme,
-                    "Session",
-                    machine.session.clone().unwrap_or_else(|| "Default".into()),
-                ))
-                .when_some(machine.why.clone(), |el, why| {
-                    el.child(muted(theme, why).text_color(theme.palette.warning))
-                })
+            machine_card
                 .child(field)
-                .when(!valid_name(&new_name), |el| {
+                .when(!valid_name(draft.read(cx).trim()), |el| {
                     el.child(
                         muted(theme, "Enter a nonempty name without spaces or slashes.")
                             .text_color(theme.palette.danger),
                     )
                 })
-                .child(
-                    row()
-                        .flex_wrap()
-                        .child(button(
-                            format!("machine-connect-{}", machine.name),
-                            if machine.is_connected() {
-                                "Reconnect"
-                            } else {
-                                "Connect"
-                            },
-                            theme,
-                            sink,
-                            UiAction::ConnectMachine(machine.name.clone()),
-                            !props.busy,
-                        ))
-                        .child(button(
-                            format!("machine-rename-{}", machine.name),
-                            "Rename",
-                            theme,
-                            sink,
-                            UiAction::RenameMachine {
-                                old_name: machine.name.clone(),
-                                new_name,
-                            },
-                            can_rename,
-                        ))
-                        .child(button(
-                            format!("machine-remove-{}", machine.name),
-                            "Remove",
-                            theme,
-                            sink,
-                            UiAction::RemoveMachine(machine.name.clone()),
-                            !props.busy,
-                        )),
-                ),
+                .child(actions_row),
         );
     }
     let network = &props.network;
+    if !props.core_runtime.supports("network.status") {
+        return column()
+            .child(machines)
+            .child(card(theme).child(heading("Iroh network")).child(muted(
+                theme,
+                "This herdr-core build does not expose network.* methods.",
+            )))
+            .into_any_element();
+    }
     let mut network_card = card(theme)
         .child(heading("Iroh network"))
+        .when(network.equivocated, |el| {
+            el.child(
+                muted(
+                    theme,
+                    "SECURITY WARNING: equivocated core identity detected on the network.",
+                )
+                .text_color(theme.palette.danger),
+            )
+        })
         .child(muted(
             theme,
             if network.enabled {
@@ -183,6 +284,12 @@ pub fn render(
                 "No active network"
             },
         ))
+        .when_some(network.mode.clone(), |el, mode| {
+            el.child(property(theme, "Mode", mode))
+        })
+        .when_some(network.cloud_url.clone(), |el, url| {
+            el.child(property(theme, "Cloud URL", url))
+        })
         .child(property(
             theme,
             "Node ID",
@@ -192,6 +299,21 @@ pub fn render(
                 &network.node_id
             },
         ))
+        .when_some(network.fingerprint.clone(), |el, fp| {
+            el.child(
+                row()
+                    .justify_between()
+                    .child(property(theme, "Fingerprint", fp.clone()))
+                    .child(button(
+                        "network-copy-fingerprint",
+                        "Copy",
+                        theme,
+                        sink,
+                        UiAction::CopyText(fp),
+                        true,
+                    )),
+            )
+        })
         .child(property(
             theme,
             "Role",
@@ -210,8 +332,20 @@ pub fn render(
                 &network.relay_url
             },
         ))
+        .when(!network.relays.is_empty(), |el| {
+            el.child(property(theme, "Relays", network.relays.join(", ")))
+        })
         .when(!network.relay_state.is_empty(), |el| {
             el.child(property(theme, "Relay state", network.relay_state.clone()))
+        })
+        .when_some(network.sync_state.clone(), |el, state| {
+            el.child(property(theme, "Sync state", state))
+        })
+        .when_some(network.sync_error.clone(), |el, err| {
+            el.child(muted(theme, format!("Sync error: {err}")).text_color(theme.palette.danger))
+        })
+        .when_some(network.ticket_exp, |el, exp| {
+            el.child(property(theme, "Ticket expires", exp.to_string()))
         })
         .child(
             row()
@@ -222,6 +356,14 @@ pub fn render(
                     theme,
                     sink,
                     UiAction::OpenDialog(DialogKind::HostedLogin),
+                    !props.busy && !network.enabled,
+                ))
+                .child(button(
+                    "network-login-cancel",
+                    "Cancel login",
+                    theme,
+                    sink,
+                    UiAction::CancelHostedLogin,
                     !props.busy && !network.enabled,
                 ))
                 .child(button(
@@ -259,6 +401,15 @@ pub fn render(
                     !props.busy && network.enabled,
                 )),
         );
+    for (local, net) in &network.shadowed {
+        network_card = network_card.child(
+            muted(
+                theme,
+                format!("Shadowed member: {net} is overridden by SSH machine {local}"),
+            )
+            .text_color(theme.palette.warning),
+        );
+    }
     if network.members.is_empty() {
         network_card = network_card.child(muted(theme, "No network devices reported."));
     }
@@ -330,39 +481,33 @@ pub fn render(
         network_card = network_card.child(muted(theme, "No pending invites."));
     }
     for invite in &network.invites {
+        let access = format!(
+            "{} · inbound {} · outbound {}",
+            if invite.admin { "Admin" } else { "Member" },
+            invite.inbound,
+            invite.outbound
+        );
         network_card = network_card.child(
             column()
-                .child(heading(invite.name.clone()))
-                .child(muted(
-                    theme,
-                    if invite.ephemeral {
-                        "Temporary device access"
-                    } else {
-                        "Persistent device access"
-                    },
-                ))
-                .when_some(invite.expires_at, |el, expiry| {
-                    el.child(muted(theme, format!("Expires at Unix timestamp {expiry}")))
+                .child(heading(format!("Invite {}", invite.id)))
+                .child(muted(theme, access))
+                .when_some(invite.invite_expires_at, |el, expiry| {
+                    el.child(muted(theme, format!("Invite expires at Unix {expiry}")))
                 })
-                .child(
-                    row()
-                        .child(button(
-                            format!("invite-copy-{}", invite.id),
-                            "Copy invite token",
-                            theme,
-                            sink,
-                            UiAction::CopyText(invite.token.clone().unwrap_or_default()),
-                            invite.token.as_ref().is_some_and(|token| !token.is_empty()),
-                        ))
-                        .child(button(
-                            format!("invite-cancel-{}", invite.id),
-                            "Cancel invite",
-                            theme,
-                            sink,
-                            UiAction::CancelNetworkInvite(invite.id.clone()),
-                            !props.busy,
-                        )),
-                ),
+                .when_some(invite.expires_at_policy, |el, expiry| {
+                    el.child(muted(theme, format!("Access expires at Unix {expiry}")))
+                })
+                .when_some(invite.joined.clone(), |el, joined| {
+                    el.child(muted(theme, format!("Joined: {joined}")))
+                })
+                .child(button(
+                    format!("invite-cancel-{}", invite.id),
+                    "Cancel invite",
+                    theme,
+                    sink,
+                    UiAction::CancelNetworkInvite(invite.id.clone()),
+                    !props.busy,
+                )),
         );
     }
     column()

@@ -26,10 +26,16 @@ pub enum SupervisorEvent {
     },
 }
 
-/// Long-lived handle owned by `herdr-ui` to trigger manual reconnects.
+/// Live connection lifecycle commands handled by the supervisor loop.
+enum SupervisorCommand {
+    Reconnect,
+    SwitchTarget(CoreTarget),
+}
+
+/// Long-lived handle owned by `herdr-ui` to trigger manual reconnects or switch core targets.
 #[derive(Clone)]
 pub struct CoreSupervisor {
-    trigger_reconnect: mpsc::UnboundedSender<()>,
+    cmd_tx: mpsc::UnboundedSender<SupervisorCommand>,
 }
 
 impl CoreSupervisor {
@@ -42,16 +48,20 @@ impl CoreSupervisor {
     ) -> (Self, mpsc::UnboundedReceiver<SupervisorEvent>) {
         let epochs = ConnectionEpochs::default();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let (reconnect_tx, mut reconnect_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
 
-        let supervisor = Self {
-            trigger_reconnect: reconnect_tx,
-        };
+        let supervisor = Self { cmd_tx };
 
         runtime.spawn(async move {
+            let mut target = target;
             let mut backoff = Duration::from_millis(250);
             loop {
-                while reconnect_rx.try_recv().is_ok() {}
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    if let SupervisorCommand::SwitchTarget(next) = cmd {
+                        target = next;
+                        backoff = Duration::from_millis(250);
+                    }
+                }
                 let _ = event_tx.send(SupervisorEvent::Connecting);
 
                 let epoch = epochs.next_epoch();
@@ -59,7 +69,7 @@ impl CoreSupervisor {
                     Ok(client) => {
                         let client = Arc::new(client);
                         backoff = Duration::from_millis(250);
-                        match client.events_subscribe(None, &[], None).await {
+                        match client.events_subscribe_with(None, None, &[], None).await {
                             Ok(sub_result) => {
                                 let version = client.hello_info().version.clone();
                                 info!(
@@ -96,7 +106,11 @@ impl CoreSupervisor {
                                                 break;
                                             }
                                         }
-                                        Some(()) = reconnect_rx.recv() => {
+                                        Some(cmd) = cmd_rx.recv() => {
+                                            if let SupervisorCommand::SwitchTarget(next) = cmd {
+                                                target = next;
+                                                backoff = Duration::from_millis(250);
+                                            }
                                             break;
                                         }
                                     }
@@ -128,7 +142,10 @@ impl CoreSupervisor {
 
                 tokio::select! {
                     () = tokio::time::sleep(backoff) => {}
-                    Some(()) = reconnect_rx.recv() => {
+                    Some(cmd) = cmd_rx.recv() => {
+                        if let SupervisorCommand::SwitchTarget(next) = cmd {
+                            target = next;
+                        }
                         backoff = Duration::from_millis(250);
                     }
                 }
@@ -140,6 +157,10 @@ impl CoreSupervisor {
     }
 
     pub fn request_reconnect(&self) {
-        let _ = self.trigger_reconnect.send(());
+        let _ = self.cmd_tx.send(SupervisorCommand::Reconnect);
+    }
+
+    pub fn switch_target(&self, target: CoreTarget) {
+        let _ = self.cmd_tx.send(SupervisorCommand::SwitchTarget(target));
     }
 }

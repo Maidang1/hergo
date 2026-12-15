@@ -33,7 +33,9 @@ fn single_pane_controls(
                 .text_size(px(11.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.secondary)
-                .child(agent_mark(agent).into_element(props.theme.is_dark, px(12.), p.secondary))
+                .when_some(agent_mark(agent), |d, mark| {
+                    d.child(mark.into_element(props.theme.is_dark, px(12.), p.secondary))
+                })
                 .child(agent.clone()),
         );
     }
@@ -500,6 +502,11 @@ pub fn render_popover(props: &TabBarProps, sink: &UiCommandSink) -> AnyElement {
             cx.stop_propagation();
             emit(&dismiss_sink, UiAction::ToggleTabMenu, window, cx);
         })
-        .child(popover)
+        .child(crate::motion::enter_slide_y(
+            popover,
+            "toolbar-tab-popover-enter",
+            crate::motion::POPOVER_ENTER,
+            -6.0,
+        ))
         .into_any_element()
 }

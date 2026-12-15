@@ -10,10 +10,10 @@ pub mod terminal;
 use std::{cell::RefCell, rc::Rc};
 
 use gpui::{
-    AnyElement, App, Div, Entity, FontWeight, SharedString, Stateful, Subscription, Window, div,
-    prelude::*, px,
+    AnimationExt as _, AnyElement, App, Div, Entity, FontWeight, SharedString, SpringAnimation,
+    Stateful, Subscription, Window, div, prelude::*, px,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use herdr_design::Icon;
 use herdr_prefs::Settings;
 
@@ -249,8 +249,6 @@ pub(crate) fn toggle(
         .aria_selected(enabled)
         .flex()
         .items_center()
-        .when(enabled, |d| d.justify_end())
-        .when(!enabled, |d| d.justify_start())
         .w(px(34.))
         .h(px(20.))
         .flex_shrink_0()
@@ -289,7 +287,16 @@ pub(crate) fn toggle(
             div()
                 .size(px(14.))
                 .rounded_full()
-                .bg(gpui::Hsla::from(knob_bg)),
+                .bg(gpui::Hsla::from(knob_bg))
+                .with_spring(
+                    SharedString::from(format!("toggle-knob-{id}")),
+                    SpringAnimation::new(crate::motion::TOGGLE_SPRING).to(if enabled {
+                        14.0_f32
+                    } else {
+                        0.0_f32
+                    }),
+                    |el, offset| el.ml(px(offset.clamp(0.0, 14.0))),
+                ),
         );
     row()
         .justify_between()
@@ -308,6 +315,14 @@ struct TextField {
     external: String,
     placeholder: String,
     callbacks: Rc<RefCell<(Change, Option<Submit>)>>,
+    _subscription: Subscription,
+}
+
+struct TextareaFieldState {
+    input: Entity<TextareaState>,
+    external: String,
+    placeholder: String,
+    callback: Rc<RefCell<Change>>,
     _subscription: Subscription,
 }
 
@@ -408,6 +423,80 @@ pub(crate) fn text_field(
         .into_any_element()
 }
 
+pub(crate) fn textarea_field(
+    field: Field<'_>,
+    height: gpui::Pixels,
+    window: &mut Window,
+    cx: &mut App,
+    change: impl Fn(String, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let next_cb: Change = Rc::new(change);
+    let init_cb = next_cb.clone();
+    let value = field.value.to_owned();
+    let placeholder = field.placeholder.to_owned();
+    let autofocus = field.autofocus;
+    let state = window.use_keyed_state(SharedString::from(field.id.clone()), cx, |window, cx| {
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .default_value(value.clone())
+                .placeholder(placeholder.clone())
+        });
+        if autofocus {
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
+        let callback = Rc::new(RefCell::new(init_cb));
+        let listener = callback.clone();
+        let subscription = window.subscribe(&input, cx, move |input, event, window, cx| {
+            let cb = listener.borrow().clone();
+            if matches!(event, InputEvent::Change) {
+                cb(input.read(cx).value().to_string(), window, cx);
+            }
+        });
+        TextareaFieldState {
+            input,
+            external: value,
+            placeholder,
+            callback,
+            _subscription: subscription,
+        }
+    });
+    let input = state.update(cx, |state, cx| {
+        *state.callback.borrow_mut() = next_cb;
+        if state.placeholder != field.placeholder {
+            state.placeholder = field.placeholder.to_owned();
+            state.input.update(cx, |input, cx| {
+                input.set_placeholder(field.placeholder.to_owned(), window, cx)
+            });
+        }
+        if state.external != field.value {
+            state.external = field.value.to_owned();
+            if state.input.read(cx).value().as_ref() != field.value {
+                state.input.update(cx, |input, cx| {
+                    input.set_value(field.value.to_owned(), window, cx)
+                });
+            }
+        }
+        state.input.clone()
+    });
+    column()
+        .gap_1()
+        .when(!field.label.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(field.label.to_owned()),
+            )
+        })
+        .child(
+            Textarea::new(&input)
+                .h(height)
+                .aria_label(field.label.to_owned())
+                .disabled(field.disabled),
+        )
+        .into_any_element()
+}
+
 struct ModalFocus {
     focus: gpui::FocusHandle,
     previous: Option<gpui::FocusHandle>,
@@ -494,7 +583,7 @@ const fn section_icon(section: SettingsSection) -> Icon {
         SettingsSection::Notifications => Icon::Bell,
         SettingsSection::CoreRuntime => Icon::Server,
         SettingsSection::Templates => Icon::PanelsTopLeft,
-        SettingsSection::Machines => Icon::Globe,
+        SettingsSection::Machines => Icon::Network,
         SettingsSection::About => Icon::SquareCode,
     }
 }
@@ -725,7 +814,16 @@ pub fn render(
                     div()
                         .text_size(px(11.))
                         .text_color(p.secondary)
-                        .when(props.busy, |el| el.child("Applying changes…"))
+                        .when(props.busy, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(crate::motion::spinner(p.secondary, px(12.)))
+                                    .child("Applying changes…"),
+                            )
+                        })
                         .when_some(
                             (!props.busy)
                                 .then(|| props.status_message.clone())
@@ -746,7 +844,7 @@ pub fn render(
         .bg(gpui::rgba(0x00000078))
         .occlude()
         .on_click(move |_, window, cx| emit(&close, UiAction::CloseSettings, window, cx))
-        .child(
+        .child(crate::motion::enter_slide_y(
             div()
                 .id("settings-modal")
                 .role(gpui::Role::Dialog)
@@ -799,7 +897,10 @@ pub fn render(
                 })
                 .child(sidebar_rail)
                 .child(content_pane),
-        )
+            "settings-modal-enter",
+            crate::motion::OVERLAY_ENTER,
+            8.0,
+        ))
         .into_any_element()
 }
 

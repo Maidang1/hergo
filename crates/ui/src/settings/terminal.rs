@@ -2,7 +2,7 @@ use super::{
     Field, card, column, heading, muted, row, segmented_item, segmented_track, text_field, toggle,
 };
 use crate::state::{SettingsProps, UiAction, UiCommandSink, emit};
-use gpui::{AnyElement, App, Window, div, prelude::*, px};
+use gpui::{Animation, AnimationExt as _, AnyElement, App, Window, div, prelude::*, px};
 use herdr_prefs::Settings;
 
 #[derive(Clone, Copy)]
@@ -137,6 +137,36 @@ pub fn render(
     } else {
         props.settings.line_height
     };
+    let cursor_h = px(props.settings.font_size.max(10.));
+    let cursor_w = px((props.settings.font_size * 0.6).max(6.));
+    let cursor_color = gpui::Hsla::from(props.theme.palette.accent);
+    let cursor_shape = match props.settings.cursor.as_str() {
+        "bar" => div().w(px(2.)).h(cursor_h).bg(cursor_color),
+        "underline" => div()
+            .w(cursor_w)
+            .h(cursor_h)
+            .flex()
+            .items_end()
+            .child(div().w_full().h(px(2.)).bg(cursor_color)),
+        _ => div()
+            .w(cursor_w)
+            .h(cursor_h)
+            .rounded(px(1.))
+            .bg(cursor_color),
+    };
+    let cursor_preview = if props.settings.cursor_blink {
+        cursor_shape
+            .with_animation(
+                "settings-preview-cursor-blink",
+                Animation::new(crate::motion::CURSOR_BLINK_PERIOD)
+                    .repeat_synced()
+                    .with_steps(2),
+                |el, delta| el.opacity(if delta < 0.5 { 1.0 } else { 0.0 }),
+            )
+            .into_any_element()
+    } else {
+        cursor_shape.into_any_element()
+    };
     typography = typography
         .child(muted(
             &props.theme,
@@ -153,7 +183,14 @@ pub fn render(
                 .text_size(px(props.settings.font_size))
                 .font_weight(gpui::FontWeight(props.settings.font_weight as f32))
                 .line_height(gpui::relative(line_scale))
-                .child("$ printf 'Hello, Herdr\\n'")
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .child("$ printf 'Hello, Herdr\\n'")
+                        .child(cursor_preview),
+                )
                 .child("0123456789  Il1 O0 {} [] →"),
         );
     let cursor = segmented_track(&props.theme).children(

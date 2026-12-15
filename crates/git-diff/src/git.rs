@@ -1,5 +1,6 @@
 use crate::{
-    Changes, Commit, Error, File, MAX_COMMITS, MAX_TEXT, Request, Status, Text, command::run,
+    Changes, Commit, Error, File, MAX_COMMITS, MAX_TEXT, Request, Status, Text,
+    command::{GitBackend, WorkingFile},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,22 +21,60 @@ pub(crate) fn valid_revision(s: &str) -> bool {
 fn missing_revision(error: &Error) -> bool {
     matches!(error, Error::Git { code: Some(1), .. })
 }
-async fn toplevel(dir: &str) -> Result<String, Error> {
-    if !Path::new(dir).is_absolute() {
+fn is_valid_abs_dir(dir: &str, remote: bool) -> bool {
+    if dir.is_empty() || dir.contains('\0') {
+        return false;
+    }
+    if remote {
+        dir.starts_with('/')
+            || (dir.len() >= 3
+                && dir.as_bytes()[0].is_ascii_alphabetic()
+                && dir.as_bytes()[1] == b':'
+                && matches!(dir.as_bytes()[2], b'/' | b'\\'))
+    } else {
+        Path::new(dir).is_absolute()
+    }
+}
+
+fn validate_relative_path(path: &str) -> Result<(), Error> {
+    let relative = Path::new(path);
+    if path.is_empty()
+        || path.contains('\0')
+        || path.starts_with(['/', '\\'])
+        || relative.is_absolute()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+        || path
+            .split(['/', '\\'])
+            .any(|part| part == ".." || part.eq_ignore_ascii_case(".git"))
+    {
+        return Err(Error::InvalidPath);
+    }
+    Ok(())
+}
+
+async fn run_git(backend: &GitBackend, root: &str, args: &[&str]) -> Result<Vec<u8>, Error> {
+    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    (backend.run_git)(root.to_owned(), owned_args).await
+}
+
+async fn toplevel(backend: &GitBackend, dir: &str) -> Result<String, Error> {
+    if !is_valid_abs_dir(dir, backend.is_remote) {
         return Err(Error::InvalidRepository);
     }
-    let out = run(dir, &["rev-parse", "--show-toplevel"]).await?;
+    let out = run_git(backend, dir, &["rev-parse", "--show-toplevel"]).await?;
     let path = utf8(&out)?;
     let path = path.strip_suffix('\n').unwrap_or(path);
     let path = path.strip_suffix('\r').unwrap_or(path);
-    if !Path::new(path).is_absolute() || path.contains('\0') {
+    if !is_valid_abs_dir(path, backend.is_remote) {
         return Err(Error::InvalidRepository);
     }
     Ok(path.into())
 }
-async fn empty_tree(root: &str) -> Result<String, Error> {
+async fn empty_tree(backend: &GitBackend, root: &str) -> Result<String, Error> {
     // No -w: do not modify the object database, including unborn repositories.
-    let out = run(root, &["hash-object", "-t", "tree", "--stdin"]).await?;
+    let out = run_git(backend, root, &["hash-object", "-t", "tree", "--stdin"]).await?;
     let hash = utf8(&out)?.trim();
     if !valid_revision(hash) {
         return Err(Error::InvalidOutput);
@@ -47,16 +86,21 @@ async fn empty_tree(root: &str) -> Result<String, Error> {
 /// The base object id is pinned once; no index refresh or network access occurs.
 pub async fn list(dir: impl AsRef<Path>) -> Result<Changes, Error> {
     let dir = dir.as_ref().to_str().ok_or(Error::InvalidPath)?;
+    list_with(&GitBackend::local(), dir).await
+}
+
+pub async fn list_with(backend: &GitBackend, dir: &str) -> Result<Changes, Error> {
     timeout(LIST_TIMEOUT, async {
-        let root = toplevel(dir).await?;
-        let base = match run(
+        let root = toplevel(backend, dir).await?;
+        let base = match run_git(
+            backend,
             &root,
             &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
         )
         .await
         {
             Ok(out) => utf8(&out)?.trim().to_string(),
-            Err(err) if missing_revision(&err) => empty_tree(&root).await?,
+            Err(err) if missing_revision(&err) => empty_tree(backend, &root).await?,
             Err(err) => return Err(err),
         };
         let mut changes = Changes {
@@ -64,8 +108,9 @@ pub async fn list(dir: impl AsRef<Path>) -> Result<Changes, Error> {
             base,
             ..Changes::default()
         };
-        fill_diff(&mut changes).await?;
-        let out = run(
+        fill_diff(backend, &mut changes).await?;
+        let out = run_git(
+            backend,
             &changes.root,
             &["ls-files", "--others", "--exclude-standard", "-z", "--"],
         )
@@ -92,9 +137,14 @@ pub async fn list(dir: impl AsRef<Path>) -> Result<Changes, Error> {
 /// when a user's Git configuration enables log.showSignature.
 pub async fn log(dir: impl AsRef<Path>) -> Result<Vec<Commit>, Error> {
     let dir = dir.as_ref().to_str().ok_or(Error::InvalidPath)?;
+    log_with(&GitBackend::local(), dir).await
+}
+
+pub async fn log_with(backend: &GitBackend, dir: &str) -> Result<Vec<Commit>, Error> {
     timeout(LIST_TIMEOUT, async {
-        let root = toplevel(dir).await?;
-        if let Err(err) = run(
+        let root = toplevel(backend, dir).await?;
+        if let Err(err) = run_git(
+            backend,
             &root,
             &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
         )
@@ -108,7 +158,8 @@ pub async fn log(dir: impl AsRef<Path>) -> Result<Vec<Commit>, Error> {
         }
         // NUL-separated fields cannot collide with unit separators in subjects.
         let limit = MAX_COMMITS.to_string();
-        let out = run(
+        let out = run_git(
+            backend,
             &root,
             &[
                 "log",
@@ -150,13 +201,22 @@ fn one_line(s: &str, limit: usize) -> String {
 
 /// Compares a commit with its first parent; root commits use the empty tree.
 pub async fn list_commit(dir: impl AsRef<Path>, hash: &str) -> Result<Changes, Error> {
+    let dir = dir.as_ref().to_str().ok_or(Error::InvalidPath)?;
+    list_commit_with(&GitBackend::local(), dir, hash).await
+}
+
+pub async fn list_commit_with(
+    backend: &GitBackend,
+    dir: &str,
+    hash: &str,
+) -> Result<Changes, Error> {
     if !valid_revision(hash) {
         return Err(Error::InvalidRevision);
     }
-    let dir = dir.as_ref().to_str().ok_or(Error::InvalidPath)?;
     timeout(LIST_TIMEOUT, async {
-        let root = toplevel(dir).await?;
-        let got = run(
+        let root = toplevel(backend, dir).await?;
+        let got = run_git(
+            backend,
             &root,
             &[
                 "rev-parse",
@@ -169,14 +229,15 @@ pub async fn list_commit(dir: impl AsRef<Path>, hash: &str) -> Result<Changes, E
         if utf8(&got)?.trim() != hash {
             return Err(Error::InvalidRevision);
         }
-        let base = match run(
+        let base = match run_git(
+            backend,
             &root,
             &["rev-parse", "--verify", "--quiet", &format!("{hash}^1")],
         )
         .await
         {
             Ok(out) => utf8(&out)?.trim().to_string(),
-            Err(err) if missing_revision(&err) => empty_tree(&root).await?,
+            Err(err) if missing_revision(&err) => empty_tree(backend, &root).await?,
             Err(err) => return Err(err),
         };
         let mut changes = Changes {
@@ -185,13 +246,13 @@ pub async fn list_commit(dir: impl AsRef<Path>, hash: &str) -> Result<Changes, E
             commit: hash.into(),
             files: Vec::new(),
         };
-        fill_diff(&mut changes).await?;
+        fill_diff(backend, &mut changes).await?;
         Ok(changes)
     })
     .await
     .map_err(|_| Error::TimedOut)?
 }
-async fn fill_diff(changes: &mut Changes) -> Result<(), Error> {
+async fn fill_diff(backend: &GitBackend, changes: &mut Changes) -> Result<(), Error> {
     let mut args = vec![
         "diff",
         "--no-ext-diff",
@@ -205,9 +266,12 @@ async fn fill_diff(changes: &mut Changes) -> Result<(), Error> {
         args.push(&changes.commit);
     }
     args.push("--");
-    changes.files = parse_name_status(&run(&changes.root, &args).await?)?;
+    changes.files = parse_name_status(&run_git(backend, &changes.root, &args).await?)?;
     args[4] = "--numstat";
-    apply_numstat(&mut changes.files, &run(&changes.root, &args).await?)?;
+    apply_numstat(
+        &mut changes.files,
+        &run_git(backend, &changes.root, &args).await?,
+    )?;
     changes.files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(())
 }
@@ -277,24 +341,33 @@ fn apply_numstat(files: &mut [File], bytes: &[u8]) -> Result<(), Error> {
 }
 
 pub async fn read(request: &Request) -> Result<Text, Error> {
-    timeout(Duration::from_secs(10), read_inner(request))
+    read_with(&GitBackend::local(), request).await
+}
+
+pub async fn read_with(backend: &GitBackend, request: &Request) -> Result<Text, Error> {
+    timeout(Duration::from_secs(10), read_inner(backend, request))
         .await
         .map_err(|_| Error::TimedOut)?
 }
-async fn read_inner(req: &Request) -> Result<Text, Error> {
-    if !Path::new(&req.root).is_absolute()
+async fn read_inner(backend: &GitBackend, req: &Request) -> Result<Text, Error> {
+    if !is_valid_abs_dir(&req.root, backend.is_remote)
         || !valid_revision(&req.base)
         || (!req.commit.is_empty() && !valid_revision(&req.commit))
     {
         return Err(Error::InvalidRevision);
     }
-    let full = local_path(&req.root, &req.file.path).await?;
     let old_path = if req.file.old_path.is_empty() {
         &req.file.path
     } else {
         &req.file.old_path
     };
-    local_path(&req.root, old_path).await?;
+    if backend.is_remote {
+        validate_relative_path(&req.file.path)?;
+        validate_relative_path(old_path)?;
+    } else {
+        local_path(&req.root, &req.file.path).await?;
+        local_path(&req.root, old_path).await?;
+    }
     if req.file.binary {
         return Ok(notice("Binary file. No text preview is available."));
     }
@@ -302,22 +375,24 @@ async fn read_inner(req: &Request) -> Result<Text, Error> {
     let mut new = Vec::new();
     let mut large = false;
     if !req.file.untracked && req.file.status != Status::Added {
-        match read_blob(&req.root, &req.base, old_path).await? {
-            Blob::Text(data) => old = data,
-            Blob::Large => large = true,
-            Blob::Other => return Ok(notice("Submodule changes cannot be previewed as text.")),
+        match read_blob(backend, &req.root, &req.base, old_path).await? {
+            WorkingFile::Text(data) => old = data,
+            WorkingFile::Large => large = true,
+            WorkingFile::Other => {
+                return Ok(notice("Submodule changes cannot be previewed as text."));
+            }
         }
     }
     if req.file.status != Status::Deleted {
         let current = if req.commit.is_empty() {
-            read_working(&full).await?
+            (backend.read_working)(req.root.clone(), req.file.path.clone()).await?
         } else {
-            read_blob(&req.root, &req.commit, &req.file.path).await?
+            read_blob(backend, &req.root, &req.commit, &req.file.path).await?
         };
         match current {
-            Blob::Text(data) => new = data,
-            Blob::Large => large = true,
-            Blob::Other => {
+            WorkingFile::Text(data) => new = data,
+            WorkingFile::Large => large = true,
+            WorkingFile::Other => {
                 return Ok(notice(
                     "Submodule or special-file changes cannot be previewed as text.",
                 ));
@@ -344,7 +419,7 @@ async fn read_inner(req: &Request) -> Result<Text, Error> {
             if !req.file.old_path.is_empty() {
                 args.push(&req.file.old_path);
             }
-            match run(&req.root, &args).await {
+            match run_git(backend, &req.root, &args).await {
                 Ok(patch) if !patch.contains(&0) => {
                     if let Ok(patch) = String::from_utf8(patch) {
                         text.patch = patch;
@@ -373,44 +448,33 @@ fn notice(message: &str) -> Text {
         ..Text::default()
     }
 }
-enum Blob {
-    Text(Vec<u8>),
-    Large,
-    Other,
-}
-async fn read_blob(root: &str, rev: &str, path: &str) -> Result<Blob, Error> {
+async fn read_blob(
+    backend: &GitBackend,
+    root: &str,
+    rev: &str,
+    path: &str,
+) -> Result<WorkingFile, Error> {
     let object = format!("{rev}:{path}");
-    if utf8(&run(root, &["cat-file", "-t", &object]).await?)?.trim() != "blob" {
-        return Ok(Blob::Other);
+    if utf8(&run_git(backend, root, &["cat-file", "-t", &object]).await?)?.trim() != "blob" {
+        return Ok(WorkingFile::Other);
     }
-    let size = run(root, &["cat-file", "-s", &object]).await?;
+    let size = run_git(backend, root, &["cat-file", "-s", &object]).await?;
     let size: usize = utf8(&size)?
         .trim()
         .parse()
         .map_err(|_| Error::InvalidOutput)?;
     if size > MAX_TEXT {
-        return Ok(Blob::Large);
+        return Ok(WorkingFile::Large);
     }
-    let data = run(root, &["cat-file", "blob", &object]).await?;
+    let data = run_git(backend, root, &["cat-file", "blob", &object]).await?;
     if data.len() > MAX_TEXT {
-        return Ok(Blob::Large);
+        return Ok(WorkingFile::Large);
     }
-    Ok(Blob::Text(data))
+    Ok(WorkingFile::Text(data))
 }
 pub(crate) async fn local_path(root: &str, path: &str) -> Result<PathBuf, Error> {
+    validate_relative_path(path)?;
     let relative = Path::new(path);
-    if path.is_empty()
-        || path.contains('\0')
-        || relative.is_absolute()
-        || relative
-            .components()
-            .any(|part| !matches!(part, Component::Normal(_)))
-        || path
-            .split(['/', '\\'])
-            .any(|part| part == ".." || part.eq_ignore_ascii_case(".git"))
-    {
-        return Err(Error::InvalidPath);
-    }
     let root = fs::canonicalize(root).await?;
     let full = root.join(relative);
     let mut parent = full.parent().ok_or(Error::InvalidPath)?;
@@ -430,26 +494,30 @@ pub(crate) async fn local_path(root: &str, path: &str) -> Result<PathBuf, Error>
         }
     }
 }
-async fn read_working(path: &Path) -> Result<Blob, Error> {
-    let metadata = fs::symlink_metadata(path).await?;
+pub(crate) async fn read_local_working(root: &str, relative: &Path) -> Result<WorkingFile, Error> {
+    let path_str = relative.to_str().ok_or(Error::InvalidPath)?;
+    let path = local_path(root, path_str).await?;
+    let metadata = fs::symlink_metadata(&path).await?;
     if metadata.file_type().is_symlink() {
-        let target = fs::read_link(path).await?;
-        return Ok(Blob::Text(target.as_os_str().as_encoded_bytes().to_vec()));
+        let target = fs::read_link(&path).await?;
+        return Ok(WorkingFile::Text(
+            target.as_os_str().as_encoded_bytes().to_vec(),
+        ));
     }
     if !metadata.is_file() {
-        return Ok(Blob::Other);
+        return Ok(WorkingFile::Other);
     }
     if metadata.len() > MAX_TEXT as u64 {
-        return Ok(Blob::Large);
+        return Ok(WorkingFile::Large);
     }
-    let file = fs::File::open(path).await?;
+    let file = fs::File::open(&path).await?;
     let mut bytes = Vec::new();
     file.take((MAX_TEXT + 1) as u64)
         .read_to_end(&mut bytes)
         .await?;
     if bytes.len() > MAX_TEXT {
-        Ok(Blob::Large)
+        Ok(WorkingFile::Large)
     } else {
-        Ok(Blob::Text(bytes))
+        Ok(WorkingFile::Text(bytes))
     }
 }

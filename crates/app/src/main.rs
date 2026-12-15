@@ -194,11 +194,15 @@ fn build_hooks(
     let prefs_full = Arc::clone(&prefs);
     let sup_full = supervisor.clone();
 
-    let sup_reconn = supervisor;
+    let sup_reconn = supervisor.clone();
+    let sup_switch = supervisor;
 
     AppPlatformHooks {
         on_reconnect: Arc::new(move || {
             sup_reconn.request_reconnect();
+        }),
+        on_switch_target: Arc::new(move |next_target| {
+            sup_switch.switch_target(next_target);
         }),
         on_notify: Arc::new(|title, body| {
             notifications::send_system_notification(&title, &body);
@@ -208,6 +212,10 @@ fn build_hooks(
                 on_reconnect: Arc::new({
                     let s = sup_plain.clone();
                     move || s.request_reconnect()
+                }),
+                on_switch_target: Arc::new({
+                    let s = sup_plain.clone();
+                    move |next_target| s.switch_target(next_target)
                 }),
                 on_notify: Arc::new(|t, b| notifications::send_system_notification(&t, &b)),
                 on_open_plain: Arc::new(|_| {}),
@@ -230,6 +238,10 @@ fn build_hooks(
                 on_reconnect: Arc::new({
                     let s = sup_full.clone();
                     move || s.request_reconnect()
+                }),
+                on_switch_target: Arc::new({
+                    let s = sup_full.clone();
+                    move |next_target| s.switch_target(next_target)
                 }),
                 on_notify: Arc::new(|t, b| notifications::send_system_notification(&t, &b)),
                 on_open_plain: Arc::new(|_| {}),

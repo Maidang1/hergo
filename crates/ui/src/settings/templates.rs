@@ -17,24 +17,36 @@ pub fn render(
         row()
             .justify_between()
             .child(heading("hc templates"))
-            .child(button(
-                "templates-refresh",
-                "Refresh",
-                theme,
-                sink,
-                UiAction::RefreshTemplates,
-                !props.busy,
-            )),
+            .child(
+                row()
+                    .child(button(
+                        "templates-new",
+                        "+ New template…",
+                        theme,
+                        sink,
+                        UiAction::OpenEditHcTemplate(None),
+                        !props.busy,
+                    ))
+                    .child(button(
+                        "templates-refresh",
+                        "Refresh",
+                        theme,
+                        sink,
+                        UiAction::RefreshTemplates,
+                        !props.busy,
+                    )),
+            ),
     );
     if props.templates.is_empty() {
-        catalog = catalog.child(muted(
-            theme,
-            if props.busy {
-                "Loading templates…"
-            } else {
-                "No hc templates are available."
-            },
-        ));
+        if props.busy {
+            catalog = catalog.child(crate::motion::loading_row(
+                theme.palette.secondary,
+                theme.palette.secondary,
+                "Loading templates…",
+            ));
+        } else {
+            catalog = catalog.child(muted(theme, "No hc templates are available."));
+        }
     }
     for (index, template) in props.templates.iter().enumerate() {
         let enabled = !props.busy && launchable(&template.name, template.error.as_deref());
@@ -48,6 +60,7 @@ pub fn render(
                 })
                 .child(
                     row()
+                        .flex_wrap()
                         .child(button(
                             format!("template-launch-{index}"),
                             "Launch in workspace",
@@ -60,6 +73,19 @@ pub fn render(
                             enabled,
                         ))
                         .child(button(
+                            format!("template-task-{index}"),
+                            "Launch with task…",
+                            theme,
+                            sink,
+                            UiAction::OpenDialog(DialogKind::SpawnAgent {
+                                parent: None,
+                                template: Some(template.name.clone()),
+                                machine: None,
+                                cwd: String::new(),
+                            }),
+                            enabled,
+                        ))
+                        .child(button(
                             format!("template-space-{index}"),
                             "New workspace",
                             theme,
@@ -69,6 +95,22 @@ pub fn render(
                                 new_space: true,
                             },
                             enabled,
+                        ))
+                        .child(button(
+                            format!("template-edit-{index}"),
+                            "Edit…",
+                            theme,
+                            sink,
+                            UiAction::OpenEditHcTemplate(Some(template.name.clone())),
+                            !props.busy,
+                        ))
+                        .child(button(
+                            format!("template-delete-{index}"),
+                            "Delete",
+                            theme,
+                            sink,
+                            UiAction::DeleteHcTemplate(template.name.clone()),
+                            !props.busy,
                         )),
                 ),
         );

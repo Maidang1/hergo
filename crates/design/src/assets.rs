@@ -58,6 +58,7 @@ icons! {
     Activity => "activity",
     Bell => "bell",
     Bot => "bot",
+    Box => "box",
     Calendar => "calendar",
     ChartColumn => "chart-column",
     Check => "check",
@@ -86,6 +87,7 @@ icons! {
     Maximize => "maximize",
     MessageSquare => "message-square",
     Monitor => "monitor",
+    Network => "network",
     Orbit => "orbit",
     Palette => "palette",
     PanelBottom => "panel-bottom",
@@ -137,7 +139,7 @@ icons! {
 /// assert!(assets.load(Icon::Bot.path()).unwrap().is_some());
 /// assert!(assets.load(Brand::Cursor.path_for(true)).unwrap().is_some());
 /// assert_eq!(assets.load("icons/missing.svg").unwrap(), None);
-/// assert_eq!(assets.list("agent-logos/").unwrap().len(), 40);
+/// assert_eq!(assets.list("agent-logos/").unwrap().len(), 42);
 /// ```
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Assets;
@@ -234,7 +236,7 @@ mod tests {
     #[test]
     fn every_icon_is_embedded_and_every_embedded_icon_is_named() {
         let files: Vec<Cow<'static, str>> = Icons::iter().collect();
-        assert_eq!(Icon::ALL.len(), 59);
+        assert_eq!(Icon::ALL.len(), 61);
         assert_eq!(Icon::ALL.len(), files.len(), "an icon file has no Icon");
         for icon in Icon::ALL {
             let path = icon.path();
@@ -300,14 +302,14 @@ mod tests {
         sorted.sort_unstable();
         assert_eq!(all, sorted);
         assert_eq!(all.iter().filter(|p| *p == "icons/bot.svg").count(), 1);
-        assert_eq!(all.iter().filter(|p| p.starts_with("icons/")).count(), 59);
+        assert_eq!(all.iter().filter(|p| p.starts_with("icons/")).count(), 61);
         assert_eq!(
             all.iter()
                 .filter(|p| p.starts_with("agent-logos/") && !p.ends_with(".dark.svg"))
                 .count(),
-            20
+            21
         );
-        assert_eq!(all.iter().filter(|p| p.ends_with(".dark.svg")).count(), 20);
+        assert_eq!(all.iter().filter(|p| p.ends_with(".dark.svg")).count(), 21);
         assert!(all.iter().all(|path| assets.load(path).unwrap().is_some()));
         let claude_codex_cursor = [
             "agent-logos/claude.dark.svg",

@@ -24,10 +24,29 @@ pub fn color(state: Option<&ProgramState>, palette: &Palette) -> Color {
     }
 }
 
-pub fn render(state: Option<&ProgramState>, theme: &UiTheme, _cx: &App) -> AnyElement {
+pub fn render(state: Option<&ProgramState>, theme: &UiTheme, cx: &App) -> AnyElement {
     let tint = color(state, &theme.palette);
     let mark = match state {
-        Some(ProgramState::Working) => Icon::Loader.svg(tint).size(px(12.)).into_any_element(),
+        Some(ProgramState::Working) => crate::motion::spinner(tint, px(12.)).into_any_element(),
+        Some(ProgramState::Blocked) if !cx.reduce_motion() => div()
+            .relative()
+            .size(px(14.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                crate::motion::pulse_halo(tint, px(14.))
+                    .absolute()
+                    .inset_0(),
+            )
+            .child(
+                div()
+                    .relative()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(gpui::Hsla::from(tint)),
+            )
+            .into_any_element(),
         Some(ProgramState::Blocked) => div()
             .size(px(12.))
             .rounded_full()
