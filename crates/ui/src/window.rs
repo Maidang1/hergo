@@ -50,10 +50,11 @@ use tokio::runtime::Handle as TokioHandle;
 use uuid::Uuid;
 
 use crate::state::{
-    CancelMode, ChangesProps, ClearPane, ClosePane, CloseTab, CloseWorkspace, ConnectionState,
-    ContextMenuKind, CopyMode, CoreRuntimeInfo, CyclePaneNext, CyclePanePrevious, DetailsProps,
-    DialogKind, DialogState, EnterResizeMode, Find, FindNext, FindPrevious, FinishedTerminalRow,
-    FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, NetworkInviteRow, NetworkMemberRow,
+    AppUpdateState, AppUpdateStatus, CancelMode, ChangesProps, CheckForUpdates, ClearPane,
+    ClosePane, CloseTab, CloseWorkspace, ConnectionState, ContextMenuKind, CopyMode,
+    CoreRuntimeInfo, CyclePaneNext, CyclePanePrevious, DetailsProps, DialogKind, DialogState,
+    EnterResizeMode, Find, FindNext, FindPrevious, FinishedTerminalRow, FocusPaneDown,
+    FocusPaneLeft, FocusPaneRight, FocusPaneUp, NetworkInviteRow, NetworkMemberRow,
     NetworkStatusInfo, NewSshWorkspace, NewTab, NewWorkspace, NextTab, NextWorkspace,
     OpenAttention, OpenCommandPalette, OpenPlainWindow, OpenSettings, PaletteItem, PaletteProps,
     PaneGridProps, PaneViewCard, PlainProps, PreviousTab, PreviousWorkspace, Quit, ReconnectCore,
@@ -82,6 +83,9 @@ pub enum WindowCoreEvent {
     },
 }
 
+/// Platform callback invoked to restart the app after staging an update.
+pub type RestartForUpdateHook = Arc<dyn Fn(Option<std::path::PathBuf>, &mut App) + Send + Sync>;
+
 /// Platform callbacks supplied by the `herdr-ui` binary crate.
 #[derive(Clone)]
 pub struct AppPlatformHooks {
@@ -91,6 +95,11 @@ pub struct AppPlatformHooks {
     pub on_open_plain: Arc<dyn Fn(&mut App) + Send + Sync>,
     pub on_open_full: Arc<dyn Fn(&mut App) + Send + Sync>,
     pub on_quit: Arc<dyn Fn(&mut App) + Send + Sync>,
+    pub on_check_updates: Arc<dyn Fn() + Send + Sync>,
+    pub on_install_update: Arc<dyn Fn() + Send + Sync>,
+    pub on_cancel_update: Arc<dyn Fn() + Send + Sync>,
+    pub on_restart_for_update: RestartForUpdateHook,
+    pub on_auto_check_updates_changed: Arc<dyn Fn(bool) + Send + Sync>,
 }
 
 impl Default for AppPlatformHooks {
@@ -102,6 +111,11 @@ impl Default for AppPlatformHooks {
             on_open_plain: Arc::new(|_| {}),
             on_open_full: Arc::new(|_| {}),
             on_quit: Arc::new(|_| {}),
+            on_check_updates: Arc::new(|| {}),
+            on_install_update: Arc::new(|| {}),
+            on_cancel_update: Arc::new(|| {}),
+            on_restart_for_update: Arc::new(|_, _| {}),
+            on_auto_check_updates_changed: Arc::new(|_| {}),
         }
     }
 }
@@ -225,6 +239,7 @@ pub struct MainWindow {
     finished_expanded: bool,
     finished_terminals: Vec<FinishedTerminalRow>,
     hidden_finished: u64,
+    app_update: AppUpdateState,
 
     _tick_task: Task<()>,
     _appearance_sub: Option<Subscription>,
@@ -408,11 +423,18 @@ impl MainWindow {
             finished_expanded: false,
             finished_terminals: Vec::new(),
             hidden_finished: 0,
+            app_update: AppUpdateState::default(),
             _tick_task: tick_task,
             _appearance_sub: appearance_sub,
         };
         win.recompute_projection(window);
         win
+    }
+
+    /// Applies the latest GitHub Release update status pushed by the background updater.
+    pub fn apply_update_state(&mut self, state: AppUpdateState, cx: &mut Context<Self>) {
+        self.app_update = state;
+        cx.notify();
     }
 
     /// Applies an event sent from the background `CoreSupervisor`.
@@ -3025,12 +3047,18 @@ impl MainWindow {
                 self.settings_section = section;
             }
             UiAction::UpdateSettings(next_settings) => {
+                let prev_auto_check = self.settings.auto_check_updates;
                 let saved = self
                     .prefs
                     .update(|s| *s = next_settings.clone())
                     .unwrap_or(next_settings);
+                let auto_check_changed = saved.auto_check_updates != prev_auto_check;
+                let auto_check_enabled = saved.auto_check_updates;
                 self.settings = saved;
                 self.refresh_theme(window, cx);
+                if auto_check_changed {
+                    (self.hooks.on_auto_check_updates_changed)(auto_check_enabled);
+                }
             }
             UiAction::ResetSettingsDefaults => {
                 let defaults = Settings::default();
@@ -4244,6 +4272,28 @@ impl MainWindow {
                 self.submit_dialog(window, cx);
             }
             UiAction::PlainRestartShell | UiAction::PlainOpenFullApp | UiAction::PlainClose => {}
+            UiAction::CheckAppUpdates => {
+                (self.hooks.on_check_updates)();
+            }
+            UiAction::DownloadAndInstallAppUpdate => {
+                (self.hooks.on_install_update)();
+            }
+            UiAction::CancelAppUpdate => {
+                (self.hooks.on_cancel_update)();
+            }
+            UiAction::RestartToApplyAppUpdate => {
+                if let AppUpdateStatus::ReadyToRestart { restart_path, .. } =
+                    &self.app_update.status
+                {
+                    (self.hooks.on_restart_for_update)(restart_path.clone(), cx);
+                }
+            }
+            UiAction::OpenExternalUrl(url) => {
+                let trimmed = url.trim();
+                if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                    cx.open_url(trimmed);
+                }
+            }
         }
         cx.notify();
     }
@@ -4850,6 +4900,11 @@ impl MainWindow {
                 window,
                 cx,
             ),
+            "check_app_updates" => {
+                self.settings_open = true;
+                self.settings_section = SettingsSection::About;
+                self.handle_ui_action(UiAction::CheckAppUpdates, window, cx);
+            }
             "reconnect" => self.handle_ui_action(UiAction::ReconnectCore, window, cx),
             "open_plain" => (self.hooks.on_open_plain)(cx),
             "spawn_agent" => self.handle_ui_action(
@@ -5049,6 +5104,18 @@ impl MainWindow {
                 subtitle: "Themes, terminal, core runtime, machines".into(),
                 shortcut: shortcut("settings"),
                 keywords: "preferences".into(),
+            },
+            PaletteItem {
+                id: "check_app_updates".into(),
+                title: "Check for Updates".into(),
+                category: "App".into(),
+                subtitle: self
+                    .app_update
+                    .available_version()
+                    .map(|ver| format!("Update v{ver} available on GitHub Releases"))
+                    .unwrap_or_else(|| "Check GitHub Releases for a newer Hergo version".into()),
+                shortcut: String::new(),
+                keywords: "github release version upgrade software update".into(),
             },
             PaletteItem {
                 id: "reconnect".into(),
@@ -5892,6 +5959,7 @@ impl Render for MainWindow {
             finished_terminals: self.finished_terminals.clone(),
             hidden_finished: self.hidden_finished,
             finished_expanded: self.finished_expanded,
+            app_update: self.app_update.clone(),
         };
         let tabbar_props = TabBarProps {
             theme: self.theme.clone(),
@@ -5997,6 +6065,7 @@ impl Render for MainWindow {
             network: self.network.clone(),
             busy: self.settings_busy,
             status_message: self.settings_status.clone(),
+            app_update: self.app_update.clone(),
         };
 
         let weak_for_bounds = cx.weak_entity();
@@ -6249,6 +6318,11 @@ impl Render for MainWindow {
             }))
             .on_action(cx.listener(|win, _: &OpenSettings, w, cx| {
                 win.handle_ui_action(UiAction::OpenSettings(SettingsSection::Appearance), w, cx);
+            }))
+            .on_action(cx.listener(|win, _: &CheckForUpdates, w, cx| {
+                win.settings_open = true;
+                win.settings_section = SettingsSection::About;
+                win.handle_ui_action(UiAction::CheckAppUpdates, w, cx);
             }))
             .on_action(cx.listener(|win, _: &OpenAttention, w, cx| {
                 win.handle_ui_action(UiAction::OpenAttention, w, cx);

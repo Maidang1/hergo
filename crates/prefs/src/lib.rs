@@ -71,6 +71,8 @@ pub struct Settings {
     /// Also shows Hergo's own reminders (output and agent state) in Herdr's
     /// terminal clients through notification.show.
     pub share_reminders: bool,
+    /// Automatically checks GitHub Releases for app updates after launch and once a day.
+    pub auto_check_updates: bool,
 }
 
 impl Default for Settings {
@@ -96,6 +98,7 @@ impl Default for Settings {
             startup_mode: "auto".into(),
             agent_view: "all".into(),
             share_reminders: false,
+            auto_check_updates: true,
         }
     }
 }
@@ -481,6 +484,9 @@ impl State {
         if let Some(on) = fields.flag("share_reminders") {
             self.values.share_reminders = on;
         }
+        if let Some(on) = fields.flag("auto_check_updates") {
+            self.values.auto_check_updates = on;
+        }
         self.extra = raw;
     }
 }
@@ -599,6 +605,7 @@ fn document(state: &mut State) -> &Map<String, Value> {
     put("startup_mode", text(&values.startup_mode));
     put("agent_view", text(&values.agent_view));
     put("share_reminders", Value::from(values.share_reminders));
+    put("auto_check_updates", Value::from(values.auto_check_updates));
     if let Some(layouts) = layouts {
         put(
             "layout_templates",

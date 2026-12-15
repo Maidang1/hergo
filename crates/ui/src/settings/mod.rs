@@ -642,6 +642,18 @@ pub fn render(
             .text_color(if active { p.text } else { p.secondary })
             .child(section_icon(section).svg(icon_color).size(px(14.)))
             .child(div().flex_1().truncate().child(section.label()))
+            .when(
+                section == SettingsSection::About && props.app_update.available_version().is_some(),
+                |el| {
+                    el.child(
+                        div()
+                            .size(px(6.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(gpui::Hsla::from(p.accent)),
+                    )
+                },
+            )
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
                 emit(

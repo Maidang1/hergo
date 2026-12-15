@@ -693,3 +693,30 @@ fn validators_know_their_values() {
         assert!(!valid_cursor(cursor));
     }
 }
+
+#[test]
+fn auto_check_updates_defaults_true_and_persists_false() {
+    let dir = TempDir::new();
+    let path = dir.join("prefs.json");
+    let store = Store::open(&path).unwrap();
+    assert!(store.settings().auto_check_updates);
+
+    store
+        .update(|v| {
+            v.auto_check_updates = false;
+        })
+        .unwrap();
+    assert!(!store.settings().auto_check_updates);
+
+    let reopened = Store::open(&path).unwrap();
+    assert!(!reopened.settings().auto_check_updates);
+
+    let bad_path = dir.join("bad_prefs.json");
+    fs::write(&bad_path, r#"{"auto_check_updates":"yes"}"#).unwrap();
+    assert!(
+        Store::open(&bad_path)
+            .unwrap()
+            .settings()
+            .auto_check_updates
+    );
+}

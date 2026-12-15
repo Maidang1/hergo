@@ -4,6 +4,7 @@
 mod menus;
 mod notifications;
 mod supervisor;
+mod updater;
 
 use std::sync::{Arc, Mutex};
 
@@ -14,10 +15,12 @@ use gpui::{
 };
 use herdr_core_client::CoreTarget;
 use herdr_prefs::Store as PrefsStore;
+use herdr_ui_views::state::AppUpdateState;
 use herdr_ui_views::window::{
     AppPlatformHooks, MainWindow, MainWindowConfig, PlainWindow, PlainWindowConfig, WindowCoreEvent,
 };
 use supervisor::{CoreSupervisor, SupervisorEvent};
+use updater::UpdateSupervisor;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -53,6 +56,7 @@ enum ActiveWindow {
 struct WindowRegistry {
     windows: Vec<ActiveWindow>,
     latest_lifecycle: Option<WindowCoreEvent>,
+    latest_update: Option<AppUpdateState>,
 }
 
 fn main() {
@@ -92,15 +96,19 @@ fn main() {
             menus::install_menus_and_keybindings(cx);
 
             let (supervisor, mut event_rx) = CoreSupervisor::spawn(&tokio_handle, target.clone());
+            let (updater, mut update_rx) =
+                UpdateSupervisor::spawn(&tokio_handle, Arc::clone(&prefs));
             let registry = Arc::new(Mutex::new(WindowRegistry::default()));
 
-            let hooks = build_hooks(
-                tokio_handle.clone(),
-                target.clone(),
-                Arc::clone(&prefs),
+            let hook_deps = HookDeps {
+                tokio: tokio_handle.clone(),
+                target: target.clone(),
+                prefs: Arc::clone(&prefs),
                 supervisor,
-                Arc::clone(&registry),
-            );
+                updater,
+                registry: Arc::clone(&registry),
+            };
+            let hooks = build_hooks(&hook_deps, true);
 
             if start_plain {
                 open_plain_window(
@@ -172,30 +180,97 @@ fn main() {
                 }
             })
             .detach();
+
+            let update_registry_pump = Arc::clone(&registry);
+            cx.spawn(async move |cx| {
+                while let Some(update_state) = update_rx.recv().await {
+                    let snapshot = {
+                        let mut guard = update_registry_pump.lock().unwrap();
+                        guard.latest_update = Some(update_state.clone());
+                        guard.windows.clone()
+                    };
+                    let mut had_stale = false;
+                    for win in snapshot {
+                        if let ActiveWindow::Main(handle) = win {
+                            let state = update_state.clone();
+                            if handle
+                                .update(cx, |main_win, _, cx| {
+                                    main_win.apply_update_state(state, cx);
+                                })
+                                .is_err()
+                            {
+                                had_stale = true;
+                            }
+                        }
+                    }
+                    if had_stale {
+                        let mut guard = update_registry_pump.lock().unwrap();
+                        guard.windows.retain(|win| match win {
+                            ActiveWindow::Main(h) => h.update(cx, |_, _, _| {}).is_ok(),
+                            ActiveWindow::Plain(h) => h.update(cx, |_, _, _| {}).is_ok(),
+                        });
+                    }
+                }
+            })
+            .detach();
         });
 }
 
-fn build_hooks(
+#[derive(Clone)]
+struct HookDeps {
     tokio: tokio::runtime::Handle,
     target: CoreTarget,
     prefs: Arc<PrefsStore>,
     supervisor: CoreSupervisor,
+    updater: UpdateSupervisor,
     registry: Arc<Mutex<WindowRegistry>>,
-) -> AppPlatformHooks {
-    let registry_for_plain = Arc::clone(&registry);
-    let tokio_plain = tokio.clone();
-    let target_plain = target.clone();
-    let prefs_plain = Arc::clone(&prefs);
-    let sup_plain = supervisor.clone();
+}
 
-    let registry_for_full = Arc::clone(&registry);
-    let tokio_full = tokio;
-    let target_full = target;
-    let prefs_full = Arc::clone(&prefs);
-    let sup_full = supervisor.clone();
+fn build_hooks(deps: &HookDeps, allow_window_spawning: bool) -> AppPlatformHooks {
+    let sup_reconn = deps.supervisor.clone();
+    let sup_switch = deps.supervisor.clone();
+    let upd_check = deps.updater.clone();
+    let upd_install = deps.updater.clone();
+    let upd_cancel = deps.updater.clone();
+    let upd_auto = deps.updater.clone();
 
-    let sup_reconn = supervisor.clone();
-    let sup_switch = supervisor;
+    let on_open_plain: Arc<dyn Fn(&mut App) + Send + Sync> = if allow_window_spawning {
+        let child_deps = deps.clone();
+        Arc::new(move |cx| {
+            let hooks = build_hooks(&child_deps, false);
+            open_plain_window(
+                cx,
+                PlainWindowConfig {
+                    tokio: child_deps.tokio.clone(),
+                    target: child_deps.target.clone(),
+                    prefs: Arc::clone(&child_deps.prefs),
+                    hooks,
+                },
+                &child_deps.registry,
+            );
+        })
+    } else {
+        Arc::new(|_| {})
+    };
+
+    let on_open_full: Arc<dyn Fn(&mut App) + Send + Sync> = if allow_window_spawning {
+        let child_deps = deps.clone();
+        Arc::new(move |cx| {
+            let hooks = build_hooks(&child_deps, false);
+            open_main_window(
+                cx,
+                MainWindowConfig {
+                    tokio: child_deps.tokio.clone(),
+                    target: child_deps.target.clone(),
+                    prefs: Arc::clone(&child_deps.prefs),
+                    hooks,
+                },
+                &child_deps.registry,
+            );
+        })
+    } else {
+        Arc::new(|_| {})
+    };
 
     AppPlatformHooks {
         on_reconnect: Arc::new(move || {
@@ -207,59 +282,27 @@ fn build_hooks(
         on_notify: Arc::new(|title, body| {
             notifications::send_system_notification(&title, &body);
         }),
-        on_open_plain: Arc::new(move |cx| {
-            let hooks = AppPlatformHooks {
-                on_reconnect: Arc::new({
-                    let s = sup_plain.clone();
-                    move || s.request_reconnect()
-                }),
-                on_switch_target: Arc::new({
-                    let s = sup_plain.clone();
-                    move |next_target| s.switch_target(next_target)
-                }),
-                on_notify: Arc::new(|t, b| notifications::send_system_notification(&t, &b)),
-                on_open_plain: Arc::new(|_| {}),
-                on_open_full: Arc::new(|_| {}),
-                on_quit: Arc::new(|cx| cx.quit()),
-            };
-            open_plain_window(
-                cx,
-                PlainWindowConfig {
-                    tokio: tokio_plain.clone(),
-                    target: target_plain.clone(),
-                    prefs: Arc::clone(&prefs_plain),
-                    hooks,
-                },
-                &registry_for_plain,
-            );
-        }),
-        on_open_full: Arc::new(move |cx| {
-            let hooks = AppPlatformHooks {
-                on_reconnect: Arc::new({
-                    let s = sup_full.clone();
-                    move || s.request_reconnect()
-                }),
-                on_switch_target: Arc::new({
-                    let s = sup_full.clone();
-                    move |next_target| s.switch_target(next_target)
-                }),
-                on_notify: Arc::new(|t, b| notifications::send_system_notification(&t, &b)),
-                on_open_plain: Arc::new(|_| {}),
-                on_open_full: Arc::new(|_| {}),
-                on_quit: Arc::new(|cx| cx.quit()),
-            };
-            open_main_window(
-                cx,
-                MainWindowConfig {
-                    tokio: tokio_full.clone(),
-                    target: target_full.clone(),
-                    prefs: Arc::clone(&prefs_full),
-                    hooks,
-                },
-                &registry_for_full,
-            );
-        }),
+        on_open_plain,
+        on_open_full,
         on_quit: Arc::new(|cx| cx.quit()),
+        on_check_updates: Arc::new(move || {
+            upd_check.check_now();
+        }),
+        on_install_update: Arc::new(move || {
+            upd_install.download_and_install();
+        }),
+        on_cancel_update: Arc::new(move || {
+            upd_cancel.cancel_download();
+        }),
+        on_restart_for_update: Arc::new(|path, cx| {
+            if let Some(path) = path {
+                cx.set_restart_path(path);
+            }
+            cx.restart();
+        }),
+        on_auto_check_updates_changed: Arc::new(move |enabled| {
+            upd_auto.set_auto_check(enabled);
+        }),
     }
 }
 
@@ -285,14 +328,19 @@ fn open_main_window(cx: &mut App, config: MainWindowConfig, registry: &Arc<Mutex
     let registry = Arc::clone(registry);
     cx.spawn(async move |cx| {
         if let Ok(handle) = task.await {
-            let replay = {
+            let (replay_core, replay_update) = {
                 let mut guard = registry.lock().unwrap();
                 guard.windows.push(ActiveWindow::Main(handle));
-                guard.latest_lifecycle.clone()
+                (guard.latest_lifecycle.clone(), guard.latest_update.clone())
             };
-            if let Some(ev) = replay {
+            if let Some(ev) = replay_core {
                 let _ = handle.update(cx, |win, window, cx| {
                     win.apply_core_event(ev, window, cx);
+                });
+            }
+            if let Some(update_state) = replay_update {
+                let _ = handle.update(cx, |win, _, cx| {
+                    win.apply_update_state(update_state, cx);
                 });
             }
         }

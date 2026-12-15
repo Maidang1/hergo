@@ -22,8 +22,8 @@ use crate::{
     chrome::{icon_button, spinning_icon_button},
     settings::{Field, text_field},
     state::{
-        ConnectionState, DialogKind, FinishedTerminalRow, SettingsSection, SidebarProps, UiAction,
-        UiCommandSink, emit,
+        AppUpdateStatus, ConnectionState, DialogKind, FinishedTerminalRow, SettingsSection,
+        SidebarProps, UiAction, UiCommandSink, emit,
     },
     status_mark,
 };
@@ -1291,59 +1291,142 @@ pub fn render(
     let filter_cycle_sink = sink.clone();
     let grouped_sink = sink.clone();
 
-    let footer = div()
-        .flex()
-        .items_center()
-        .h(px(36.))
-        .flex_shrink_0()
-        .px(px(10.))
-        .gap(px(4.))
-        .border_t_1()
-        .border_color(p.border)
-        .child(
-            div()
-                .id("sidebar-settings")
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .h(px(26.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .focusable()
-                .hover(move |d| d.bg(gpui::Hsla::from(p.hover)))
-                .text_size(px(12.))
-                .text_color(p.secondary)
-                .child(Icon::Settings.svg(p.secondary).size(px(14.)))
-                .child("Settings")
-                .on_click(move |_, window, cx| {
-                    emit(
-                        &settings_sink,
-                        UiAction::OpenSettings(SettingsSection::Appearance),
-                        window,
-                        cx,
+    let footer = if let Some(update_label) = sidebar_update_pill_label(&props.app_update.status) {
+        let update_sink = sink.clone();
+        div()
+            .flex()
+            .items_center()
+            .h(px(36.))
+            .flex_shrink_0()
+            .px(px(10.))
+            .gap(px(4.))
+            .border_t_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .id("sidebar-update")
+                    .role(gpui::Role::Button)
+                    .aria_label(update_label.clone())
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .bg(gpui::Hsla::from(p.accent.alpha(0.14)))
+                    .hover(move |d| d.bg(gpui::Hsla::from(p.accent.alpha(0.22))))
+                    .cursor_pointer()
+                    .focusable()
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(gpui::Hsla::from(p.accent)),
                     )
-                }),
-        )
-        .child(div().flex_1())
-        .child(icon_button(
-            "sidebar-shortcuts",
-            Icon::SquareCode,
-            "Keyboard reference",
-            false,
-            UiAction::ToggleShortcutPanel,
-            &props.theme,
-            sink,
-        ))
-        .child(icon_button(
-            "sidebar-more",
-            Icon::Ellipsis,
-            "Sidebar menu",
-            props.sidebar_menu_open,
-            UiAction::ToggleSidebarMenu,
-            &props.theme,
-            sink,
-        ));
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child(update_label),
+                    )
+                    .on_click(move |_, window, cx| {
+                        emit(
+                            &update_sink,
+                            UiAction::OpenSettings(SettingsSection::About),
+                            window,
+                            cx,
+                        )
+                    }),
+            )
+            .child(icon_button(
+                "sidebar-settings-icon",
+                Icon::Settings,
+                "Settings",
+                false,
+                UiAction::OpenSettings(SettingsSection::Appearance),
+                &props.theme,
+                sink,
+            ))
+            .child(icon_button(
+                "sidebar-shortcuts",
+                Icon::SquareCode,
+                "Keyboard reference",
+                false,
+                UiAction::ToggleShortcutPanel,
+                &props.theme,
+                sink,
+            ))
+            .child(icon_button(
+                "sidebar-more",
+                Icon::Ellipsis,
+                "Sidebar menu",
+                props.sidebar_menu_open,
+                UiAction::ToggleSidebarMenu,
+                &props.theme,
+                sink,
+            ))
+    } else {
+        div()
+            .flex()
+            .items_center()
+            .h(px(36.))
+            .flex_shrink_0()
+            .px(px(10.))
+            .gap(px(4.))
+            .border_t_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .id("sidebar-settings")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .focusable()
+                    .hover(move |d| d.bg(gpui::Hsla::from(p.hover)))
+                    .text_size(px(12.))
+                    .text_color(p.secondary)
+                    .child(Icon::Settings.svg(p.secondary).size(px(14.)))
+                    .child("Settings")
+                    .on_click(move |_, window, cx| {
+                        emit(
+                            &settings_sink,
+                            UiAction::OpenSettings(SettingsSection::Appearance),
+                            window,
+                            cx,
+                        )
+                    }),
+            )
+            .child(div().flex_1())
+            .child(icon_button(
+                "sidebar-shortcuts",
+                Icon::SquareCode,
+                "Keyboard reference",
+                false,
+                UiAction::ToggleShortcutPanel,
+                &props.theme,
+                sink,
+            ))
+            .child(icon_button(
+                "sidebar-more",
+                Icon::Ellipsis,
+                "Sidebar menu",
+                props.sidebar_menu_open,
+                UiAction::ToggleSidebarMenu,
+                &props.theme,
+                sink,
+            ))
+    };
 
     let root = div()
         .id("workspace-sidebar")
@@ -1580,28 +1663,40 @@ pub fn render_popover(props: &SidebarProps, sink: &UiCommandSink) -> AnyElement 
     }
     let p = props.theme.palette;
     let dismiss_sink = sink.clone();
-    let menu_items: [(&str, Icon, UiAction); 6] = [
+    let menu_items: [(&str, Icon, Vec<UiAction>); 7] = [
         (
             "Settings",
             Icon::Settings,
-            UiAction::OpenSettings(SettingsSection::Appearance),
+            vec![UiAction::OpenSettings(SettingsSection::Appearance)],
+        ),
+        (
+            "Check for Updates",
+            Icon::Download,
+            vec![
+                UiAction::OpenSettings(SettingsSection::About),
+                UiAction::CheckAppUpdates,
+            ],
         ),
         (
             "New Workspace…",
             Icon::FolderPlus,
-            UiAction::OpenNewWorkspaceDialog { ssh: false },
+            vec![UiAction::OpenNewWorkspaceDialog { ssh: false }],
         ),
         (
             "Add SSH Machine…",
             Icon::Server,
-            UiAction::OpenNewWorkspaceDialog { ssh: true },
+            vec![UiAction::OpenNewWorkspaceDialog { ssh: true }],
         ),
-        ("Command Palette", Icon::Search, UiAction::OpenPalette),
-        ("Reconnect Core", Icon::RefreshCw, UiAction::ReconnectCore),
+        ("Command Palette", Icon::Search, vec![UiAction::OpenPalette]),
+        (
+            "Reconnect Core",
+            Icon::RefreshCw,
+            vec![UiAction::ReconnectCore],
+        ),
         (
             "Changes & Git Diff",
             Icon::GitBranch,
-            UiAction::ToggleChanges,
+            vec![UiAction::ToggleChanges],
         ),
     ];
     let mut popover = div()
@@ -1622,7 +1717,7 @@ pub fn render_popover(props: &SidebarProps, sink: &UiCommandSink) -> AnyElement 
         .text_color(p.text)
         .text_size(px(12.))
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
-    for (idx, (label, icon, action)) in menu_items.into_iter().enumerate() {
+    for (idx, (label, icon, actions)) in menu_items.into_iter().enumerate() {
         let item_sink = sink.clone();
         popover = popover.child(
             div()
@@ -1640,7 +1735,9 @@ pub fn render_popover(props: &SidebarProps, sink: &UiCommandSink) -> AnyElement 
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     emit(&item_sink, UiAction::ToggleSidebarMenu, window, cx);
-                    emit(&item_sink, action.clone(), window, cx);
+                    for action in &actions {
+                        emit(&item_sink, action.clone(), window, cx);
+                    }
                 }),
         );
     }
@@ -1668,6 +1765,27 @@ fn is_plain_untracked_shell(agent: &AgentProjection) -> bool {
             agent.agent_name.trim().to_ascii_lowercase().as_str(),
             "zsh" | "bash" | "sh" | "fish" | "nu" | "dash" | "tcsh" | "ksh"
         )
+}
+
+pub(crate) fn sidebar_update_pill_label(status: &AppUpdateStatus) -> Option<String> {
+    match status {
+        AppUpdateStatus::Available(release) => Some(format!("Update v{}", release.version)),
+        AppUpdateStatus::Downloading {
+            downloaded,
+            total: Some(total),
+            ..
+        } if *total > 0 => {
+            let pct = (downloaded.saturating_mul(100) / *total).min(100);
+            Some(format!("Downloading {pct}%"))
+        }
+        AppUpdateStatus::Downloading { .. } => Some("Downloading…".into()),
+        AppUpdateStatus::Installing { .. } => Some("Installing…".into()),
+        AppUpdateStatus::ReadyToRestart { .. } => Some("Restart to update".into()),
+        AppUpdateStatus::Idle
+        | AppUpdateStatus::Checking
+        | AppUpdateStatus::UpToDate
+        | AppUpdateStatus::Error { .. } => None,
+    }
 }
 
 #[cfg(test)]
@@ -1835,5 +1953,63 @@ mod tests {
         net.via = true;
         assert_eq!(MachineKind::from_machine(&net), MachineKind::Network);
         assert_eq!(MachineKind::from_machine(&net).icon(), Icon::Network);
+    }
+
+    #[test]
+    fn sidebar_update_pill_label_reflects_actionable_states() {
+        let release = crate::state::UpdateReleaseInfo {
+            version: "0.2.0".into(),
+            tag_name: "rust-v0.2.0".into(),
+            notes: None,
+            release_url: "https://github.com/Maidang1/hergo/releases/tag/rust-v0.2.0".into(),
+            asset_name: None,
+            asset_size: None,
+            published_date: None,
+            can_install: true,
+            install_unavailable_reason: None,
+        };
+        assert_eq!(sidebar_update_pill_label(&AppUpdateStatus::Idle), None);
+        assert_eq!(sidebar_update_pill_label(&AppUpdateStatus::Checking), None);
+        assert_eq!(sidebar_update_pill_label(&AppUpdateStatus::UpToDate), None);
+        assert_eq!(
+            sidebar_update_pill_label(&AppUpdateStatus::Error {
+                message: "offline".into(),
+                release_url: None,
+            }),
+            None
+        );
+        assert_eq!(
+            sidebar_update_pill_label(&AppUpdateStatus::Available(release.clone())),
+            Some("Update v0.2.0".into())
+        );
+        assert_eq!(
+            sidebar_update_pill_label(&AppUpdateStatus::Downloading {
+                release: release.clone(),
+                downloaded: 50,
+                total: Some(100),
+            }),
+            Some("Downloading 50%".into())
+        );
+        assert_eq!(
+            sidebar_update_pill_label(&AppUpdateStatus::Downloading {
+                release: release.clone(),
+                downloaded: 50,
+                total: None,
+            }),
+            Some("Downloading…".into())
+        );
+        assert_eq!(
+            sidebar_update_pill_label(&AppUpdateStatus::Installing {
+                release: release.clone(),
+            }),
+            Some("Installing…".into())
+        );
+        assert_eq!(
+            sidebar_update_pill_label(&AppUpdateStatus::ReadyToRestart {
+                release,
+                restart_path: None,
+            }),
+            Some("Restart to update".into())
+        );
     }
 }

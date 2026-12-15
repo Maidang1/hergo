@@ -60,6 +60,7 @@ actions!(
         ToggleShortcutPanel,
         OpenCommandPalette,
         OpenSettings,
+        CheckForUpdates,
         SaveLayoutTemplate,
         OpenAttention,
         ReconnectCore,
@@ -131,7 +132,7 @@ impl SettingsSection {
             Self::CoreRuntime => "Core Runtime",
             Self::Templates => "Templates",
             Self::Machines => "Machines & Network",
-            Self::About => "About & Shortcuts",
+            Self::About => "About & Updates",
         }
     }
 }
@@ -571,6 +572,119 @@ pub enum UiAction {
     PlainRestartShell,
     PlainOpenFullApp,
     PlainClose,
+
+    // App updates (GitHub Releases)
+    CheckAppUpdates,
+    DownloadAndInstallAppUpdate,
+    CancelAppUpdate,
+    RestartToApplyAppUpdate,
+    OpenExternalUrl(String),
+}
+
+/// Metadata for a newer release discovered on GitHub Releases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateReleaseInfo {
+    pub version: String,
+    pub tag_name: String,
+    pub notes: Option<String>,
+    pub release_url: String,
+    pub asset_name: Option<String>,
+    pub asset_size: Option<u64>,
+    pub published_date: Option<String>,
+    pub can_install: bool,
+    pub install_unavailable_reason: Option<String>,
+}
+
+/// Observable lifecycle state of in-app update checking and installation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AppUpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(UpdateReleaseInfo),
+    Downloading {
+        release: UpdateReleaseInfo,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Installing {
+        release: UpdateReleaseInfo,
+    },
+    ReadyToRestart {
+        release: UpdateReleaseInfo,
+        restart_path: Option<std::path::PathBuf>,
+    },
+    Error {
+        message: String,
+        release_url: Option<String>,
+    },
+}
+
+/// Snapshot of GitHub update state shared across windows, sidebar, and Settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppUpdateState {
+    pub current_version: String,
+    pub repo: String,
+    pub status: AppUpdateStatus,
+    pub last_checked_unix_secs: Option<u64>,
+}
+
+impl Default for AppUpdateState {
+    fn default() -> Self {
+        Self {
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            repo: "Maidang1/hergo".to_owned(),
+            status: AppUpdateStatus::Idle,
+            last_checked_unix_secs: None,
+        }
+    }
+}
+
+impl AppUpdateState {
+    #[must_use]
+    pub fn available_version(&self) -> Option<&str> {
+        match &self.status {
+            AppUpdateStatus::Available(release)
+            | AppUpdateStatus::Downloading { release, .. }
+            | AppUpdateStatus::Installing { release }
+            | AppUpdateStatus::ReadyToRestart { release, .. } => Some(&release.version),
+            AppUpdateStatus::Idle
+            | AppUpdateStatus::Checking
+            | AppUpdateStatus::UpToDate
+            | AppUpdateStatus::Error { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.status,
+            AppUpdateStatus::Checking
+                | AppUpdateStatus::Downloading { .. }
+                | AppUpdateStatus::Installing { .. }
+        )
+    }
+
+    #[must_use]
+    pub fn release_url(&self) -> String {
+        match &self.status {
+            AppUpdateStatus::Available(release)
+            | AppUpdateStatus::Downloading { release, .. }
+            | AppUpdateStatus::Installing { release }
+            | AppUpdateStatus::ReadyToRestart { release, .. } => release.release_url.clone(),
+            AppUpdateStatus::Error {
+                release_url: Some(url),
+                ..
+            } => url.clone(),
+            AppUpdateStatus::Idle
+            | AppUpdateStatus::Checking
+            | AppUpdateStatus::UpToDate
+            | AppUpdateStatus::Error {
+                release_url: None, ..
+            } => format!("https://github.com/{}/releases", self.repo),
+        }
+    }
 }
 
 /// Callback sink passed into view components so views stay decoupled from RPC & state storage.
@@ -663,6 +777,7 @@ pub struct SidebarProps {
     pub finished_terminals: Vec<FinishedTerminalRow>,
     pub hidden_finished: u64,
     pub finished_expanded: bool,
+    pub app_update: AppUpdateState,
 }
 
 /// Props for the top tab strip (`tabbar.rs`).
@@ -917,6 +1032,7 @@ pub struct SettingsProps {
     pub network: NetworkStatusInfo,
     pub busy: bool,
     pub status_message: Option<String>,
+    pub app_update: AppUpdateState,
 }
 
 /// Props for single-terminal `--plain` mode (`plain.rs`).

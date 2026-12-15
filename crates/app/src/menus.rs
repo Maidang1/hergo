@@ -2,9 +2,9 @@
 
 use gpui::{App, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType};
 use herdr_ui_views::state::{
-    ClearPane, ClosePane, CloseWorkspace, CopyMode, CyclePaneNext, CyclePanePrevious, Find,
-    FindNext, FindPrevious, FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp,
-    NewSshWorkspace, NewTab, NewWorkspace, NextTab, OpenAttention, OpenCommandPalette,
+    CheckForUpdates, ClearPane, ClosePane, CloseWorkspace, CopyMode, CyclePaneNext,
+    CyclePanePrevious, Find, FindNext, FindPrevious, FocusPaneDown, FocusPaneLeft, FocusPaneRight,
+    FocusPaneUp, NewSshWorkspace, NewTab, NewWorkspace, NextTab, OpenAttention, OpenCommandPalette,
     OpenPlainWindow, OpenSettings, PreviousTab, Quit, ReconnectCore, RenamePane, RenameWorkspace,
     RestartCore, SaveLayoutTemplate, SplitHorizontal, SplitVertical, ToggleChanges, ToggleDetails,
     ToggleReminders, ToggleShortcutPanel, ToggleSidebar, ToggleZenMode, ToggleZoom,
@@ -20,6 +20,7 @@ fn default_menus() -> Vec<Menu> {
     vec![
         Menu::new("Herdr UI").items([
             MenuItem::action("Settings...", OpenSettings),
+            MenuItem::action("Check for Updates...", CheckForUpdates),
             MenuItem::separator(),
             MenuItem::action("New Plain Terminal", OpenPlainWindow),
             MenuItem::separator(),
