@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  Herdr 的原生桌面客户端，让工作区、Git 工作树、AI 编程助手和多窗格终端集中在一个窗口里。
+  Herdr 的原生桌面客户端，让工作区、Git 改动、AI 编程助手和多窗格终端集中在一个窗口里。
 </p>
 
 <p align="center">
@@ -14,233 +14,203 @@
   <a href="https://github.com/Maidang1/hergo/issues">反馈问题</a>
 </p>
 
-Hergo 取名自 **Her**dr 与 my**go**，使用 Go 和 [mygo](https://github.com/egoist/mygo) 构建。支持 macOS、Windows 和 Linux，界面与终端均为原生渲染，无需 WebView 或 Node.js 运行时。
+Hergo 使用 Rust（edition 2024）与 [GPUI](https://gpui.rs) 构建，界面与终端都在一个进程内原生渲染，不嵌入 WebView，也不依赖 Node.js 运行时。仓库、可执行文件与安装包沿用 `herdr-ui` 这个名字。Hergo 连接并驱动 `herdr-core`（可执行文件 `hc`）：状态与终端的唯一权威都在核心，客户端只负责展示与输入。
 
 ## 可以做什么
 
-- **管理工作区**：浏览 [Herdr](https://github.com/herdrdev/herdr) 会话、工作区与 Git 工作树，查看分支、领先与落后提交数和本地监听端口。
-- **使用多窗格终端**：新建与切换标签，水平或垂直分屏，调整比例、方向聚焦、放大窗格，并保存和恢复标签布局。
-- **连接 SSH 工作区**：主窗口的 Spaces 同时展示本机和远端工作区。点击工作区可直接打开它的原生标签和窗格。
+- **管理工作区**：浏览 herdr-core 的空间、标签与窗格，查看侧栏里的分支、领先/落后提交数和本地监听端口，在详情抽屉里看标题、地址、机器、PID、工作目录、命令与前后台进程。
+- **使用多窗格终端**：新建与切换标签，水平或垂直分屏，移动焦点、交换窗格顺序、拖动分隔线调整比例、放大单个窗格，并重命名工作区、标签与窗格。
+- **连接远端机器**：添加 SSH 或 `--via` 命令机器，把本机与远端工作区同时列在侧栏里，点开即可进入它的终端；在设置里管理 Iroh 网络状态与邀请。
 - **查看代码改动**：浏览未提交改动和最近 100 条提交，使用单栏或左右对照 diff、语法高亮、搜索及手动刷新。
-- **跟进 AI 编程助手**：按工作区查看 agent 状态与详情，发送 prompt、启动 agent，以及设置停止提醒或输出匹配提醒。
-- **整理会话**：拖拽排序工作区与标签，将窗格移到其他标签或工作区，筛选全部、需要处理或工作中的 agent。
-- **调整终端外观**：设置字体、光标与键盘行为，跟随 Herdr 配色，或选择 Hergo 及 Monokai Pro 亮暗主题。
-- **使用本地终端**：通过纯净终端模式打开本地 shell 与标签，也可以将它设为默认启动方式。
-- **管理 Herdr**：安装或选择 Herdr，管理插件、会话恢复配置与 SSH 机器，并检查应用更新。
+- **跟进 AI 编程助手**：按 herdr-core 报告的代理状态展示侧栏 Agent 列表，支持分组、按 All / Attention / Working / Here 过滤，跳到需要处理的窗格，并保留提醒抽屉。
+- **整理布局**：保存当前布局为模板随时套用，也可以在设置里启动 `hc templates` 提供的模板。
+- **调整终端外观**：字体、字号、字重、行高、最小对比度、光标样式与闪烁、Option 作 Alt、选中即复制；配色可选 Morandi Native、跟随 herdr-core 配置或 20 个内置 Herdr 调色板（含 Monokai Pro 与 Monokai Pro Light）。
+- **使用纯净终端**：以 `--plain` 打开只有一个本地 shell 的窗口，没有侧栏或标签栏，可随时切回完整窗口。
+- **不收尾的服务**：关闭窗口或退出应用只断开客户端，不会停止 herdr-core 服务或其中的终端。
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/Maidang1/hergo/releases/latest) 下载对应平台的安装包。建议使用同一 release 提供的 SHA-256 文件校验下载内容。
+安装包由 [Rust Package 工作流](.github/workflows/rust-package.yml) 生成，每个平台附带 `SHA256SUMS` 校验文件。当前只构建以下三种产物：
 
-| 平台 | 安装包 | 环境 |
+| 平台 | 产物 | 环境 |
 | --- | --- | --- |
-| macOS | 通用 `.dmg` | 同时支持 Apple Silicon 与 Intel |
-| Windows x64 | `-setup.exe` 或便携 `.zip` | 原生 Windows 桌面 |
-| Linux amd64 / arm64 | `.deb` 或便携 `.tar.gz` + `install.sh` | Ubuntu 22.04+ 为验证基线，需要 glibc、GTK 3 和图形会话 |
+| macOS（Apple Silicon / arm64） | `Herdr-UI-<version>-macos-arm64.dmg`，另有 `.app.tar.gz` | macOS 13 及以上，包内已带 `hc` |
+| Linux（x86_64） | `herdr-ui-<version>-linux-x86_64.tar.gz` | Ubuntu 24.04 为验证基线，归档内含 `herdr-ui` 与 `hc` |
+| Windows（x64，实验性） | `herdr-ui-<version>-windows-x86_64.zip` | 归档内含 `herdr-ui.exe` 与 `hc.exe` |
 
 ### macOS
 
-打开 DMG，将 **Hergo.app** 拖入 Applications。
+打开 DMG，将 **Herdr UI**（`herdr-ui.app`）拖入 Applications。`hc` 已经放进应用包的 `Contents/Helpers/hc`，无需另外安装。
 
-当前应用使用 ad hoc 签名，未经 Apple 公证。首次启动被 Gatekeeper 阻止时，确认安装包来源后执行：
+应用使用 ad hoc 签名，未经 Apple 公证。首次启动被 Gatekeeper 阻止时，确认安装包来源后执行：
 
 ```sh
-xattr -dr com.apple.quarantine "/Applications/Hergo.app"
+xattr -dr com.apple.quarantine "/Applications/herdr-ui.app"
 ```
-
-### Windows
-
-运行安装器，或完整解压便携 ZIP 后启动应用。请保留解压目录中的资源文件。
-
-安装、原生终端支持与构建说明见 [Windows 支持文档](docs/windows-support.md)。
 
 ### Linux
 
-`amd64` 对应 x86_64，`arm64` 对应 aarch64。
+完整解压归档后运行其中的 `./herdr-ui`，同目录保留 `hc`。桌面环境需要 GTK 之外，GPUI 还依赖 Vulkan、Wayland 或 X11、fontconfig、freetype 与 xkbcommon；CI 在 Ubuntu 24.04 上验证，构建依赖列表见工作流。
 
-- **Debian / Ubuntu**：执行 `sudo apt install ./hergo_<version>_<arch>.deb`，安装后运行 `hergo`。
-- **用户级安装**：下载同一 release 的 `install.sh` 和便携归档，以普通用户执行 `sh install.sh ./hergo-<version>-linux-<arch>.tar.gz`。
-- **便携运行**：完整解压归档，运行其中的 `./hergo`，并保留所有资源和动态库。
+### Windows
 
-用户级安装需要将 `~/.local/bin` 加入 PATH，支持应用内更新。系统级 `.deb` 安装请使用新版 `.deb` 更新，不要以 root 运行 GUI。
-
-GTK 依赖、完整命令和平台限制见 [Linux 支持文档](docs/linux-support.md)。
+完整解压 ZIP 后运行 `herdr-ui.exe`，并让 `hc.exe` 留在同一目录。Windows 支持目前是实验性的，尚缺实机验收。
 
 ## 第一次启动
 
-Hergo 使用本机安装的 Herdr，不捆绑 Herdr 可执行文件。启动时会在 PATH 和常见安装目录中查找 `herdr`；从 macOS Dock 或 Finder 打开时，也会补上登录 shell 的 PATH。
+Hergo 不捆绑 `hc`，会按以下顺序查找 `herdr-core`：
+
+1. `--hc-bin <path>` 指定的可执行文件；
+2. 环境变量 `HC_BIN` 或 `HERDR_CORE_BIN`；
+3. 应用可执行文件旁边的 sidecar（macOS 为 `../Helpers`，安装包已经放好 `hc`）；
+4. `~/.local/bin` 下的 `hc` / `herdr-core`；
+5. `PATH` 中的 `hc` / `herdr-core`。
+
+连接目标这样确定：`--socket` 或 `HC_SOCKET` → herdr-core 的 `config.toml` 里可选的 `socket` 字段 → 运行目录下的 `herdr-core/<session>.sock`（Windows 为命名管道）。会话名取自 `--session` 或 `HC_SESSION`，默认 `default`。
 
 | 本机状态 | 启动行为 |
 | --- | --- |
-| Herdr 已安装，默认会话正在运行 | 直接连接，显示工作区与终端 |
-| Herdr 已安装，默认会话尚未运行 | 启动 `herdr server`，等待连接后进入 |
-| Herdr 未安装 | 显示安装页，可安装官方版本、选择已有可执行文件或打开纯净终端 |
+| 核心已在监听 | 直接握手、订阅状态并显示工作区与终端 |
+| 核心未运行，且未使用 `--connect` | 执行 `hc server start --json`，稍等 socket 就绪后连接 |
+| 找不到 `hc` | 标题栏显示连接失败与原因；用 `--hc-bin` 或 `HC_BIN` 指定可执行文件后重试 |
+| 连接中断 | 标题栏显示重连状态，以 250ms 起翻倍、上限 5s 退避重试，也可手动 Reconnect |
 
-**Install Herdr** 使用官方安装脚本：[Unix](https://herdr.dev/install.sh) / [Windows](https://herdr.dev/install.ps1)。Windows 和 Linux 的 CI 集成测试使用 Herdr 0.9.5，实际可用 API 取决于本机运行的 Herdr 版本。
+命令行参数（clap 长选项）：
 
-在 **Settings → Herdr → Startup** 中选择默认启动方式：
+```sh
+herdr-ui --plain                  # 直接打开纯净终端窗口
+herdr-ui --connect                # 只连接，不自动启动 hc server
+herdr-ui --socket /path/to.sock   # 指定 socket 或命名管道
+herdr-ui --session work           # 指定 herdr-core 会话
+herdr-ui --hc-bin /path/to/hc     # 指定 hc 可执行文件
+```
 
-- **Automatic / Herdr**：进入 Herdr 工作区；未安装时显示安装页。
-- **Plain terminal**：打开本地 shell，不连接 Herdr。
+在 **Settings → Terminal → Startup** 里可以选择启动方式：Automatic 与 Full app 打开完整窗口，Plain terminal 打开纯净终端窗口。
 
-命令行 `-plain` 或 `-connect` 可覆盖本次启动方式。指定 `-socket`、`HERDR_SOCKET_PATH` 或具名 `HERDR_SESSION` 时，只连接指定会话，不启动服务。
-
-关闭 Hergo 不会停止 Herdr 服务或关闭会话。终端已有 owner 时，应用提供诊断信息和 Retry，不会自动接管。
+偏好保存在系统配置目录下的 `hergo/prefs.json`；新路径不存在时会读取旧的 `herdr-ui/prefs.json`，之后的修改写到新路径。偏好读写失败时回退为内存中的默认值。关闭 Hergo 不会停止 herdr-core 服务或关闭已打开的会话。
 
 ## 日常使用
 
 ### 工作区与终端
 
-选择工作区和标签，即可查看标签中的可见终端。使用菜单、右键菜单或命令面板管理标签、分屏和布局。
-
-Herdr 默认 prefix 为 `Ctrl+B`，再按动作键；prefix 后按 `?` 查看快捷键参考。自定义绑定与平台差异见 [快捷键说明](docs/keyboard-parity.md)。
+选择侧栏里的工作区和标签即可进入它的终端。工具栏、右键菜单、原生菜单与命令面板（`Cmd+P` / `Ctrl+Shift+P`）使用同一套动作；侧栏宽度可拖动，范围 220–320px。标题栏右侧提供 Git 改动、详情与标签菜单入口。
 
 常用 macOS 快捷键：
 
 | 操作 | 快捷键 |
 | --- | --- |
-| 命令与会话导航 | `Cmd+P` |
-| 新建 / 关闭标签 | `Cmd+T` / `Cmd+W` |
+| 命令面板 | `Cmd+P` |
+| 新建工作区 / 新建标签 | `Cmd+Shift+N` / `Cmd+T` |
 | 垂直 / 水平分屏 | `Cmd+D` / `Cmd+Shift+D` |
-| 查找终端文字 | `Cmd+F` |
+| 关闭窗格 | `Cmd+W` |
+| 上一个 / 下一个窗格 | `Cmd+[` / `Cmd+]` |
+| 按方向聚焦窗格 | `Cmd+Option+方向键` |
+| 上一个 / 下一个标签 | `Cmd+Shift+[` / `Cmd+Shift+]` |
 | 显示 / 隐藏侧栏 | `Cmd+B` |
-| 跳到等待中的 agent | `Cmd+J` |
+| 详情抽屉 | `Cmd+I` |
+| 跳到需要处理的窗格 | `Cmd+J` |
+| 终端内查找 / 下一个匹配 | `Cmd+F` / `Cmd+G` |
+| 清空终端 | `Cmd+K` |
+| 快捷键参考 | `Cmd+/` |
+| Zen 模式 | `Ctrl+Cmd+Z` |
 | 设置 | `Cmd+,` |
-| 放大 / 缩小 / 重置字号 | `Cmd+=` / `Cmd+-` / `Cmd+0` |
-| 行首 / 行尾 / 删到行首 | `Cmd+←` / `Cmd+→` / `Cmd+⌫` |
-| 按词左移 / 右移 | `Option+←` / `Option+→` |
+| 退出 | `Cmd+Q` |
 
-纯净终端还支持 `Cmd+Shift+[ / ]` 和 `Cmd+1…9` 切换标签；其他平台使用对应的 `Ctrl+Shift` 组合键，并支持 `Ctrl+Tab`。单独的 Ctrl 组合键交给 shell。
+其他平台使用 `Ctrl+Shift` 组合（如 `Ctrl+Shift+T`、`Ctrl+Shift+W`、`Ctrl+Shift+B`），Linux 用 `Ctrl+Alt+D` 水平分屏、`Ctrl+Shift+[ / ]` 切换窗格，Windows 用 `Ctrl+Shift+E` 水平分屏、`Ctrl+Shift+方向键` 聚焦；`Ctrl+PageUp / PageDown` 切换标签。完整的平台差异由快捷键抽屉实时读出。
+
+终端内默认 prefix 为 `Ctrl+B`：`prefix ?` 打开快捷键参考，`prefix s` 打开设置，`prefix c` 新建标签，`prefix v` / `prefix -` 分屏，`prefix h j k l` 聚焦，`prefix Shift+h j k l` 交换窗格，`prefix z` 放大，`prefix x` 关闭窗格，`prefix r` 进入调整比例模式，`prefix [` 进入 copy mode，`prefix 空格` 循环窗格，`prefix 1…9` 切换标签，`prefix q` 关闭窗口（终端继续在核心运行）。
+
+终端内查找是字面量智能大小写搜索，命中会高亮并可前后跳转，也支持重叠匹配与 Unicode 大小写折叠。
+
+### 纯净终端
+
+纯净终端窗口只有一个终端视口，顶部显示终端标题、工作目录与运行状态，并提供 Restart Shell 与 Open Full App。它同样通过 herdr-core 创建并 attach 一个本地 shell，所以关闭窗口不会终止那个 shell。
 
 ### 查看代码改动
 
-在 Git 工作区点击工具栏的 Git 图标，或选择 **View → Show Changes**。不是 Git 仓库时隐藏该入口。
-
-左侧显示未提交改动、最近 100 条提交与文件列表，右侧连续展示文件 diff。选择历史提交可查看它相对第一个父提交的改动；**Unified / Split** 切换单栏与左右对照，**Refresh** 重新读取改动。
-
-已暂存和未暂存改动合并显示，未跟踪文件按新增内容预览。视图状态按工作区保留，关闭 Changes 后终端会话继续运行。该视图只读；二进制、非 UTF-8 或大文件会显示提示或有界 patch。
+点击工具栏的 Git 图标，或选择 **View → Toggle Changes & Git Diff**。左侧显示未提交改动、最近 100 条提交与文件列表，右侧连续展示文件 diff；**Unified / Split** 切换单栏与左右对照，**Refresh** 重新读取改动。视图只读，二进制、非 UTF-8 或超长内容会以提示代替正文（单文件上限 1 MiB、输出上限 4 MiB、diff 行数上限 100,000）。
 
 ### Agent 与提醒
 
-在侧栏查看 agent 状态，通过 **Pane → Agent and Process Details** 查看详情，通过 **Pane → Notify When Output Matches** 设置一次输出提醒。
+herdr-core 通过程序自己输出的 OSC 7501 报告代理状态。Hergo 把这些状态显示为侧栏 Agent 列表：可切换分组、循环切换 All / Attention / Working / Here 过滤，未读窗格带标记，`Cmd+J` 直接跳到需要处理的窗格。
 
-输出提醒检查最近 80 行，已有匹配会立即触发；Details 中可选 Rust 正则及 1–1440 分钟超时，默认 30 分钟。提醒可取消，连接或终端身份变化时结束，不自动重复。
+当某个窗格从工作转为等待或完成时，Hergo 会产生提醒：提醒抽屉（View → Toggle Reminders）保留最近的需要处理与已完成条目，可逐条跳转、忽略或全部忽略；提示卡片与系统通知由 **Settings → Notifications** 控制。忽略提醒不会关闭终端。
 
-### 配色
+### 配色与通知
 
-默认跟随 Herdr 的 `config.toml`，自动同步窗口和终端的默认背景、文字与选区。修改配置后会自动应用；暂时无法读取或解析时保留当前配色。
+默认配色方案是 `herdr`：读取 herdr-core 的 `config.toml`（缺失时使用内置默认），支持 `auto_switch` 与亮暗中覆盖；解析失败时保留当前配色。也可以在 **Settings → Appearance** 直接选 Morandi Native、Herdr Config，或 20 个内置调色板中的任意一个（catppuccin、tokyo-night、dracula、nord、gruvbox、one-dark、solarized、kanagawa、rose-pine、vesper、monokai-pro 等，均有亮/暗配对）。窗口外观可跟随系统，或强制 Light / Dark。
 
-要单独设置 Hergo，在 **Settings → Appearance** 关闭 **Follow Herdr**，再选择 System、Hergo Light、Hergo Dark、Herdr 内置主题、Monokai Pro 或 Monokai Pro Light。
+**Settings → Notifications** 控制提醒的投递方式（Off / In-app / System）、应用内卡片所在的四个角落、0–3600 秒的延迟，以及是否把提醒共享给终端客户端。系统通知在 macOS 走 `osascript`、Linux 走 `notify-send`，Windows 目前不发送，均为尽力而为。
 
-跟随 Herdr 时支持亮暗自动切换及自定义覆盖，例如：
+### 其他设置
 
-```toml
-[theme]
-name = "gruvbox"
-auto_switch = true
-dark_name = "gruvbox"
-light_name = "gruvbox-light"
-```
-
-跟随配置中的 `monokai-pro` 或 `monokai-pro-light` 配合 `auto_switch = true` 时，Hergo 会按系统外观切换这两个本地主题。Herdr 本身是否支持这些名称取决于其版本。配色来源与授权见 [主题说明](internal/design/herdr-ATTRIBUTION.md)。
-
-### 更新与偏好
-
-正式打包且安装位置可写的应用在启动 10 秒后检查更新，此后每天检查一次。也可使用 **Check for Updates** 菜单，或在 **Settings → Updates** 中设置自动检查与安装。下载的更新经过 Ed25519 签名校验。
-
-偏好保存在系统配置目录下的 `hergo/prefs.json`。新文件不存在时会读取旧版偏好，后续修改写入新路径。当前应用标识为 `dev.hergo`，启动命令为 `hergo`；跨名称更新仍需各平台实机验证。`v0.0.6` 及更早版本需要手动安装一次新版才能使用应用内更新。
+- **Terminal**：字体族、字号（8–48）、字重（100–900）、行高（1–2）、最小对比度（1–21）、光标样式（Block / Bar / Underline）与闪烁、Option 作 Alt/Meta、选中即复制、启动方式。
+- **Core Runtime**：核心连接状态、版本、会话、socket 路径、`hc` 可执行文件、运行时间与资源，以及 Refresh / Reconnect / Restart core / Stop core。停止或重启核心会中断现有连接。
+- **Templates**：刷新 `hc templates` 清单并在工作区或新工作区启动；也列出本应用保存的布局模板，可套用或删除。
+- **Machines & Network**：添加 SSH 或 `--via` 机器（名称、连接目标、会话），查看状态并 Reconnect / Rename / Remove；Iroh 网络卡片显示 Network enabled、Node ID、Relay，可 Create invite、复制 Node ID、Leave network，并列出待处理邀请（临时或长期访问，可复制或取消）。
+- **About & Shortcuts**：UI 与核心版本、只读快捷键清单。
 
 ## 从源码开发
 
-需要 `go.mod` 指定的 Go 版本、Python 3.10+，以及当前平台的原生窗口环境。普通构建无需 npm。
+需要 stable Rust 工具链（[rust-toolchain.toml](rust-toolchain.toml) 已声明 stable + rustfmt + clippy）以及当前平台的原生窗口依赖。Linux 上的构建依赖与 CI 相同：`pkg-config libssl-dev libasound2-dev libfontconfig1-dev libfreetype6-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev libsqlite3-dev`。
 
 ```sh
 git clone https://github.com/Maidang1/hergo.git
 cd hergo
-make test
-make run
+cargo run --bin herdr-ui            # 构建并打开 Hergo
+cargo test --workspace              # 全部单元测试
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo build --release --bin herdr-ui
 ```
 
-请使用 `make` 或 `scripts/go.sh`。包装脚本会为固定版本的 mygo 生成带必要终端补丁的工作区，不修改 Go module cache。Windows 使用 `python scripts/go.py`，详见平台文档。
+工作区包含 9 个 crate：`crates/design`（颜色、形状、嵌入图标与代理品牌图）、`crates/prefs`、`crates/core-client`（framed 协议与 `hc` 发现）、`crates/workspace`（布局树、快照、文档与合并、prefix）、`crates/sidebar-info`、`crates/git-diff`、`crates/terminal-view`（alacritty_terminal + GPUI 自绘元素）、`crates/ui`（窗口与全部视图）与 `crates/app`（二进制、菜单、通知、连接监督）。
 
-| 命令 | 用途 |
-| --- | --- |
-| `make test` | Python 发布契约测试、Go 测试和 vet |
-| `make build` | 构建 `bin/hergo` 和协议探针 |
-| `make run` | 构建并打开 Hergo |
-| `make probe` | 只读检查 Herdr、配置与布局 |
-| `make window` | 打开本地 `/bin/cat` 测试窗口，不连接 Herdr |
-| `make integration` | 使用隔离服务验证终端插件与原生窗口 |
-| `make package` | 打包当前架构的 macOS `.app` |
-| `make dmg` | 打包 macOS 通用 `.app` 与 `.dmg` |
-| `make linux` | 打包 Linux 双架构 `.deb`、便携归档与安装脚本 |
-
-macOS 测试若遇到 Unix socket 路径过长，可使用 `TMPDIR=/tmp make test`。
-
-指定 Herdr 可执行文件或会话：
+macOS 打包：
 
 ```sh
-./bin/hergo -herdr /path/to/herdr
-./bin/hergo -socket /path/to/herdr.sock
-./bin/hergo -plain
+./packaging/bundle-macos.sh            # 先 cargo build --release，再组装 herdr-ui.app
+./packaging/bundle-macos.sh --skip-build --version 0.1.0 --dmg --out-dir dist
 ```
 
-默认启动可能启动本机 Herdr 服务。集成测试传入显式 socket，使用独立临时服务，不关闭用户已有会话。开发期首次启动终端可能下载经过校验的原生库，正式安装包已包含动态库。
+脚本把 `hc` 放进 `Contents/Helpers/hc`（与运行时的查找顺序一致），打包 id 为 `dev.hergo.ui`，可用 `--debug`、`--skip-build`、`--version`、`--hc-bin`、`--out-dir` 调整。归档名称形如 `Herdr-UI-<version>-macos-arm64.dmg`，同时生成 `.app.tar.gz` 与 `SHA256SUMS`。
 
-### 图标资源
+### 资源与图标
 
-应用图标将 Herdr 的公羊、卷角与终端提示符，以及 mygo 的五色感叹号组合成小羊造型。源文件为 [icon.svg](assets/app/icon.svg)，README 与安装包使用 [icon.png](assets/app/icon.png)。设计来源见 [图标说明](assets/app/ICON-NOTICE.md)。
-
-修改应用图标后生成 PNG：
-
-```sh
-resvg -w 1024 -h 1024 assets/app/icon.svg assets/app/icon.png
-```
-
-重新生成界面使用的嵌入图标：
-
-```sh
-npm ci
-npm run icons
-```
-
-图标来源清单位于 `scripts/icons.json` 与 `internal/icons/SOURCES.txt`。
+应用图标把 Herdr 的公羊与终端提示符、以及 mygo 的五色感叹号组合成小羊造型，源文件为 [icon.svg](assets/app/icon.svg)，README 与安装包使用 [icon.png](assets/app/icon.png)，来源说明见 [ICON-NOTICE.md](assets/app/ICON-NOTICE.md)。界面使用的 59 个图标与 20 个代理品牌图（含亮暗两版共 40 个文件）编译期由 `rust-embed` 嵌入，运行时不读磁盘、不下载。
 
 ## 发布
 
-1. 更新 `mygo.json` 的 `version`，在 `CHANGELOG.md` 添加对应说明。
-2. 运行 `make test` 并提交。
-3. 推送与版本一致的 `vX.Y.Z` 标签。
+1. 更新 [crates/app/Cargo.toml](crates/app/Cargo.toml) 的 `version`，并在 [CHANGELOG.md](CHANGELOG.md) 写明变更。
+2. 运行 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace`。
+3. 推送 `rust-v<version>` 形状的标签，或手动触发 [Rust Package 工作流](.github/workflows/rust-package.yml)。
 
-[Release 工作流](.github/workflows/release.yml)会并行测试和打包 macOS、Windows 与 Linux 双架构，所有平台成功后统一创建 GitHub Release。手动触发只生成工作流产物，不发布 release。
+工作流在 macOS 上跑格式检查、clippy 与工作区测试，然后安装 `hc`、构建 release 二进制并打 DMG；Linux 与 Windows 各自跑测试、构建并打归档。三个平台分别上传 `herdr-ui-macos-arm64`、`herdr-ui-linux-x86_64`、`herdr-ui-windows-x86_64` artifact，每个都带 `SHA256SUMS`。工作流目前只上传构建产物，不创建 GitHub Release；应用内也没有自动更新器，升级方式是下载新版本包替换。
 
-应用更新签名使用 Actions secret `MYGO_UPDATER_PRIVATE_KEY`，仓库配置仅保存公钥。缺少密钥或签名产物会停止发布。
+网站由 [Pages 工作流](.github/workflows/pages.yml) 部署 `website/`，推送涉及该目录时会先执行 `node --check website/app.js`。
 
 ## 文档与已知限制
 
-- [设计与实现](docs/implementation.md)、[功能对齐](docs/feature-parity-plan.md)、[快捷键说明](docs/keyboard-parity.md)。
-- [Windows 支持](docs/windows-support.md)、[Linux 支持](docs/linux-support.md)、[API schema](reference/herdr-api-schema.json)。
-- [侧栏验证](docs/sidebar-validation.md)及 [M0](docs/m0-validation.md)、[M1](docs/m1-validation.md)、[M2](docs/m2-validation.md)、[M3](docs/m3-validation.md)、[M4](docs/m4-validation.md) 验收记录。
+- [架构与实现](docs/implementation.md)：模块划分、数据所有权、线协议与同步、终端视图、偏好与主题、打包方式。
+- 协议参考：[hc 线协议摘要](reference/hc-wire-protocol.md)、[hc OpenRPC](reference/hc.openrpc.json)、[Herdr API schema](reference/herdr-api-schema.json)。这些是保存下来的机器可读参考，不保证等于本机 `hc` 版本。
 - [Pencil 设计稿](docs.pen/new.pen)；`docs.pen/01.pen` 为历史素材。
+- [网站源码](website/index.html) 与 [网站说明](website/README.md)。
 
-Windows IME、AltGr、DPI，Linux X11/Wayland 与 IME，以及 macOS 系统 IME、真实鼠标和 VoiceOver 等仍需实机验收。Windows 终端通过原生 endpoint 渲染，不支持内联图像。
+已知限制：
 
-### SSH 工作区
-
-从侧栏底部的 **… → Add SSH Machine…** 添加机器，填写 SSH Host 别名、`user@host` 或 `ssh://user@host:port`。显示名称可选，会话默认为 `default`。Herdr 在交互式终端中处理设置。已启用的机器会在 **Spaces** 下显示各自的工作区，点击目录即可打开。右键点击机器分组可断开连接，远端会话和进程继续运行。
-
-原生 SSH 支持 macOS、Linux 和 Windows（需安装 OpenSSH 客户端）连接 macOS 或 Linux 主机。连接沿用 OpenSSH 的主机密钥验证和密钥认证。使用带口令的私钥时，可以先将密钥加载到 ssh-agent。需要交互式认证时，可通过 **Settings → Machines → Open in Terminal…** 打开 Herdr。远端文件、Git diff 和端口信息暂未接入。
-
-会话恢复设置会修改 Herdr 的 `config.toml`，仅在下次启动 Herdr 时生效。开启终端历史保存时，请留意其中可能包含的敏感内容。
+- macOS 只构建 arm64（没有 Intel 或通用二进制）；Linux 只构建 x86_64；两个平台都不提供 `.deb` 之类的系统安装包。
+- Windows 构建会产出便携归档，但缺少实机验收。
+- 应用内更新器、插件管理与 Herdr 会话恢复配置写入都不在当前实现里；偏好文件只保存 Hergo 自身的窗口、终端、通知与模板设置。
+- 远端机器的工作区可以打开终端，但远端文件浏览、Git diff 与端口采集尚未接入。
+- 真实窗口材质、字体抗锯齿、GTK / Wayland / Windows 端点、IME 与组合输入等仍需实机验证；自动化测试只覆盖 crate 层面。
 
 ## 许可证与致谢
 
-项目代码采用 [MIT License](LICENSE)。感谢 [Herdr](https://github.com/herdrdev/herdr)、[mygo](https://github.com/egoist/mygo) 及相关开源项目。
+项目代码采用 [MIT License](LICENSE)。感谢 [Herdr](https://github.com/herdrdev/herdr) 与 [mygo](https://github.com/egoist/mygo)：前者提供了核心与配色基准，后者的名字与标识构成了 Hergo 的名字和图标灵感（仓库里已没有任何 Go 代码或 Go 构建依赖）。
 
 第三方代码、图标和品牌标识保留各自的许可证与权利声明：
 
-- [Herdr 配色与 Monokai Pro 主题来源](internal/design/herdr-ATTRIBUTION.md)
-- [Monokai Pro MIT 许可证](internal/design/monokai-pro-LICENSE)
-- [应用图标说明](assets/app/ICON-NOTICE.md)与[设计图标授权](assets/icons/NOTICE.md)
-- [Lucide 图标许可证](internal/icons/LICENSE-lucide)
-- [Lobe 图标许可证](internal/icons/LICENSE-lobe)
+- [Herdr 配色与 Monokai Pro 主题来源](crates/design/herdr-ATTRIBUTION.md)
+- [Herdr 主题许可证](crates/design/herdr-LICENSE)与 [Monokai Pro MIT 许可证](crates/design/monokai-pro-LICENSE)
+- [应用图标说明](assets/app/ICON-NOTICE.md)与[界面图标授权](assets/icons/NOTICE.md)
+- [Lobe 图标许可证](assets/licenses/lobe-icons-1.98.0.LICENSE)

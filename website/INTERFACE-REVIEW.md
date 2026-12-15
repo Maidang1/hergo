@@ -2,7 +2,7 @@
 
 模式：full。范围：`website/` 中英双语官网，包括首屏、原生应用交互预览、工作流程、原生体验介绍、下载、FAQ、页脚与 404。实现为原生 HTML/CSS/JavaScript；沿用暖白、橙色和系统字体。原生应用预览单独使用应用源码中的窗口配色及紧凑布局。
 
-最终视觉参照为用户提供的真实应用截图，并对照 `internal/design/palette.go`、`internal/ui/sidebar.go`、`internal/ui/tabbar.go`。不修改桌面应用源码，不提交或部署网站。
+最终视觉参照为用户提供的真实应用截图，并对照 `crates/design/src/palette.rs`、`crates/ui/src/sidebar.rs`、`crates/ui/src/tabbar.rs`。不修改桌面应用源码，不提交或部署网站。
 
 | Domain | Evidence inspected | Result |
 | --- | --- | --- |

@@ -1,5 +1,5 @@
 /* Native window surfaces and geometry follow:
-   internal/design/palette.go, internal/ui/sidebar.go, internal/ui/tabbar.go.
+   crates/design/src/palette.rs, crates/ui/src/sidebar.rs, crates/ui/src/tabbar.rs.
    The terminal transcript is illustrative, not a connected session. */
 .native-viewport { overflow-x: auto; border-radius: 14px; box-shadow: var(--shadow-window); scrollbar-color: oklch(.55 .01 75) var(--surface-soft); scrollbar-width: thin; }
 .native-viewport:focus-visible { outline-offset: 5px; }

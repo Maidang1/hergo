@@ -13,18 +13,10 @@
 .vscode/
 
 # Local secrets.
-mygo-update.key
 .env
 .env.*
 
-# M0 build and local verification artifacts.
+# Local build output and packaging artifacts.
 /bin/
 /dist/
-/.m0/
-/node_modules/
-
-# Generated pinned dependency workspace and local patches.
-/.build/
-__pycache__/
-*.pyc
 /target/

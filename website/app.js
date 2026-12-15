@@ -12,7 +12,7 @@
     "hero.title": "Parallel work.<br><span>A clearer head.</span>",
     "hero.description": "Your terminals, Git worktrees, and coding agents.<br>Together in Hergo, a native desktop client for Herdr.",
     "hero.download": "Download Hergo",
-    "platform.windows": "Windows (experimental)",
+    "platform.windows": "Windows x64 (experimental)",
     "demo.caption": "One window. Your whole workspace.",
     "demo.disclaimer": "Interactive preview · Sample session",
     "demo.connected": "Herdr connected",
@@ -70,32 +70,32 @@
     "scene.tab.2": "Changes",
     "native.eyebrow": "Considered down to the keys",
     "native.title": "Feeling at home is <span>the whole point.</span>",
-    "native.description": "Built with Go and mygo. Native interface and terminal.<br>No WebView or Node.js runtime required.",
+    "native.description": "Built with Rust and GPUI. Native interface and terminal.<br>No WebView or Node.js runtime required.",
     "native.keyboard.label": "Keep your hands on the keys",
     "native.keyboard.title": "Your next move, already in reach.",
     "native.keyboard.body": "Open the command palette, focus a pane, or jump to a waiting agent. The usual moves, without reaching for the mouse.",
-    "native.keyboard.note": "macOS shortcuts shown. Other platforms are in the docs.",
+    "native.keyboard.note": "macOS shows ⌘P and ⌘J. Windows and Linux use Ctrl+Shift combinations.",
     "native.theme.label": "Make it feel like you",
     "native.theme.title": "Your terminal. Your kind of quiet.",
     "native.theme.body": "Follow your Herdr colors, or choose Hergo and Monokai Pro light and dark themes. Fonts and cursors are yours to set, too.",
     "native.plain.title": "Or, just a good terminal.",
-    "native.plain.body": "Plain terminal mode opens a local shell with multiple tabs, without connecting to Herdr.",
+    "native.plain.body": "Plain terminal mode opens a single local shell window with --plain, no sidebar and no tab bar, and you can switch back to the full window at any time.",
     "download.eyebrow": "A little room for your next idea",
     "download.title": "Your workspace. <span>Ready when you are.</span>",
     "download.description": "Free and open source. Choose your system and get started.",
     "download.platforms": "Download platform",
     "download.guide": "Installation guide",
     "download.license": "MIT licensed · Free to use",
-    "download.all": "All packages & SHA-256 checksums ↗",
+    "download.all": "All packages & SHA256SUMS files ↗",
     "faq.eyebrow": "A few more things",
     "faq.title": "Before you get going.",
     "faq.docs": "Read the project docs",
     "faq.0.q": "Do I need to install Herdr first?",
-    "faq.0.a": "Hergo uses Herdr running on your machine and doesn't bundle its executable. On first launch, it finds your installation or helps you install Herdr or choose an existing executable. For a local shell, go straight to plain terminal mode.",
+    "faq.0.a": "Hergo connects to herdr-core, the hc executable. It looks for hc through --hc-bin, HC_BIN / HERDR_CORE_BIN, next to the executable (../Helpers on macOS), ~/.local/bin, and PATH, and starts the service with hc server start --json when needed. Pass --connect to attach to an existing service only. When a connection fails, the interface shows the connection state and a reconnect action.",
     "faq.1.q": "Will closing Hergo stop my work?",
-    "faq.1.a": "Closing Hergo doesn't stop the Herdr service or close its sessions. Reopen the app to reconnect. If a terminal already has an owner, Hergo offers diagnostics and a retry action instead of taking over automatically.",
+    "faq.1.a": "Closing Hergo doesn't stop the herdr-core service or close the sessions it opened. Reopen the app to connect again; if the connection drops, the interface shows the state and a reconnect action.",
     "faq.2.q": "Which systems are supported?",
-    "faq.2.a": "macOS on Apple Silicon and Intel, and Linux amd64 / arm64. Windows x64 support is experimental. Ubuntu 22.04+ is the Linux validation baseline; glibc, GTK 3, and a graphical session are required. See the project docs for full requirements and known limitations.",
+    "faq.2.a": "The current release workflow produces macOS arm64 (Apple Silicon) and Linux x86_64, with Windows x64 as experimental support. The Linux archive is built on Ubuntu 24.04 and needs a graphical session at runtime; the macOS build requires macOS 13 or later.",
     "faq.3.q": "Can I contribute?",
     "faq.3.a": "Please do. Hergo is MIT licensed, with source code and build instructions on GitHub. Report an issue, share your experience, or contribute code.",
     "faq.source": "Explore the source ↗",
@@ -109,22 +109,22 @@
   };
   const platformCopy = {
     macos: {
-      architecture: "Apple Silicon + Intel",
-      guide: "https://github.com/Maidang1/hergo#macos",
-      zh: ["下载 macOS 版", "通用 DMG 安装包。打开后，将 Hergo 拖入 Applications。", "当前版本未经 Apple 公证。首次打开若被阻止，请按安装说明操作。"],
-      en: ["Hergo for macOS", "One universal DMG. Open it and drag Hergo into Applications.", "The app is not currently notarized by Apple. If your first launch is blocked, follow the installation guide."],
+      architecture: "macOS / Apple Silicon (arm64)",
+      guide: "https://github.com/Maidang1/hergo#readme",
+      zh: ["下载 macOS 版", "Herdr-UI-<version>-macos-arm64.dmg 磁盘映像（另有 .app.tar.gz）。打开后将 Herdr UI 拖入 Applications，sidecar hc 位于包内 Contents/Helpers。", "应用使用 ad-hoc 签名，未经 Apple 公证。首次打开若被 Gatekeeper 阻止，请按安装说明操作。"],
+      en: ["Hergo for macOS", "A Herdr-UI-<version>-macos-arm64.dmg disk image, plus a .app.tar.gz archive. Open it and drag Herdr UI into Applications; the hc sidecar lives in Contents/Helpers.", "The app is ad-hoc signed and not notarized by Apple. If Gatekeeper blocks your first launch, follow the installation guide."],
     },
     windows: {
       architecture: "Windows / x64",
-      guide: "https://github.com/Maidang1/hergo/blob/main/docs/windows-support.md",
-      zh: ["下载 Windows 版（实验性）", "选择 .exe 安装器或便携 ZIP。解压后，请保留目录中的全部资源文件。", "Windows x64 为实验性支持，原生终端不支持内联图像。平台要求见安装说明。"],
-      en: ["Hergo for Windows (experimental)", "Choose the .exe installer or portable ZIP. Keep all resource files together after extracting.", "Windows x64 support is experimental. The native terminal does not support inline images. See the guide for platform requirements."],
+      guide: "https://github.com/Maidang1/hergo#readme",
+      zh: ["下载 Windows 版（实验性）", "便携 ZIP，内含 herdr-ui.exe 与 hc.exe。完整解压后运行，请保留目录中的两个可执行文件。", "Windows x64 为实验性支持，原生终端不支持内联图像。平台要求见仓库 README。"],
+      en: ["Hergo for Windows (experimental)", "A portable ZIP with herdr-ui.exe and hc.exe inside. Extract it fully and keep both executables in the same directory.", "Windows x64 support is experimental, and the native terminal does not support inline images. See the repository README for platform requirements."],
     },
     linux: {
-      architecture: "Linux / amd64 + arm64",
-      guide: "https://github.com/Maidang1/hergo/blob/main/docs/linux-support.md",
-      zh: ["下载 Linux 版", "提供 amd64 和 arm64 的 .deb 与便携 .tar.gz，以及用户级安装脚本。", "以 Ubuntu 22.04+ 为验证基线，需要 glibc、GTK 3 和图形会话。"],
-      en: ["Hergo for Linux", "Available as .deb and portable .tar.gz packages for amd64 and arm64, with a user-level installer.", "Ubuntu 22.04+ is the validation baseline. Requires glibc, GTK 3, and a graphical session."],
+      architecture: "Linux / x86_64",
+      guide: "https://github.com/Maidang1/hergo#readme",
+      zh: ["下载 Linux 版", "便携 .tar.gz，内含 herdr-ui 与 hc。解压后保持两者在同一目录，运行 ./herdr-ui。", "仅提供 x86_64，以 Ubuntu 24.04 为构建基线。运行时需要图形会话（Wayland 或 X11），较旧的发行版需要更新的 glibc 与图形库。"],
+      en: ["Hergo for Linux", "A portable .tar.gz with herdr-ui and hc inside. Keep both in the same directory after extracting, then run ./herdr-ui.", "x86_64 only, built on Ubuntu 24.04. A graphical session (Wayland or X11) is required at runtime; older distributions need a newer glibc and graphics libraries."],
     },
   };
   const translatedElements = [...document.querySelectorAll("[data-i18n]")];
@@ -180,8 +180,8 @@
     toggle.setAttribute("aria-label", language === "zh" ? "Switch to English" : "切换到中文");
     document.title = language === "zh" ? "Hergo · 并行开发，思路清晰。" : "Hergo · Parallel work. A clearer head.";
     const description = language === "zh"
-      ? "Hergo 是 Herdr 的原生桌面客户端，将终端、Git 工作树和 AI 编程助手集中在一个窗口。支持 macOS 和 Linux，Windows 为实验性支持。"
-      : "Hergo brings your terminals, Git worktrees, and coding agents together in one native desktop client for Herdr. For macOS and Linux, with experimental Windows support.";
+      ? "Hergo 是 Herdr 的原生桌面客户端，将终端、Git 工作树和 AI 编程助手集中在一个窗口。Rust + GPUI 原生渲染，支持 macOS、Linux 和实验性 Windows。"
+      : "Hergo brings your terminals, Git worktrees, and coding agents together in one native desktop client for Herdr. Native Rust and GPUI, for macOS, Linux, and experimental Windows.";
     document.querySelector('meta[name="description"]').content = description;
     document.querySelector('meta[property="og:title"]').content = document.title;
     document.querySelector('meta[property="og:description"]').content = description;
@@ -243,7 +243,7 @@
       announce(language === "zh" ? `演示视图：${button.textContent.trim()}` : `Preview: ${button.textContent.trim()}`);
     });
   });
-  const branches = { hergo: "main", website: "feat/landing", api: "fix/auth", docs: "main", cli: "feat/completions", examples: "main" };
+  const branches = { "herdr-ui": "main", website: "feat/landing", api: "fix/auth", docs: "main", cli: "feat/completions", examples: "main" };
   document.querySelectorAll("[data-workspace]").forEach((button) => {
     button.addEventListener("click", () => {
       const project = button.dataset.workspace;
