@@ -213,7 +213,7 @@ jobs:
       - name: Combine checksums
         run: |
           cd release-assets
-          cat *-SHA256SUMS > SHA256SUMS
+          cat *-SHA256SUMS | tr -d '\r' > SHA256SUMS
 
       - name: Publish GitHub release
         env:

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0
+
+- Rewrite Hergo (`herdr-ui`) in Rust (edition 2024) with native GPUI 0.3 rendering and direct `herdr-core` (`hc`) framed socket integration, removing the Go implementation.
+- Expand `herdr-core` capabilities: remote SSH/via machines with remote Git diff & sidebar info adapters, Iroh mesh network status/invites/hosted login, live terminal watchers, scrollback editor, OpenRPC schema inspector, layout & `hc` templates, image paste, and native motion/animations.
+- Add GitHub Releases update detection and in-app self-updating powered by `gpui-updater-core` (automatic background checks, Settings -> About & Updates panel, sidebar update indicator, OS menu & command palette entries, SHA-256 verification, and in-place restart).
+- Add multi-platform GitHub Actions packaging & release workflow for macOS (`arm64` `.dmg` / `.app.tar.gz`), Linux (`x86_64` `.tar.gz`), and Windows (`x64` `.zip`) with `SHA256SUMS`.
+
 ## 0.0.25
 
 - Make the animated status-mark test sample fixed points in each animation cycle. The test had blocked the 0.0.24 release on Linux.
