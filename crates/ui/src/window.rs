@@ -27,14 +27,14 @@ use herdr_sidebar_info::{
     TabSnapshot, WorkspaceSnapshot,
 };
 use herdr_terminal_view::{TerminalEvent, TerminalView, colors::TerminalColors};
-use herdr_workspace::doc::{DocLoad, STATE_DOC, Space, Tab, WorkspaceDoc, Worktree};
+use herdr_workspace::doc::{DocLoad, STATE_DOC, Space, Tab, WorkspaceDoc};
 use herdr_workspace::geometry::{Direction, Rect, SplitDirection};
 use herdr_workspace::identity::{IdentityGuard, TargetId};
 use herdr_workspace::layout::Layout;
 use herdr_workspace::machine::{CoreInfo, MachineInfo};
 use herdr_workspace::merge::merge;
 use herdr_workspace::prefix::{PrefixMachine, direct_keys_for_platform};
-use herdr_workspace::projection::{AgentFilter, AppProjection};
+use herdr_workspace::projection::{AgentFilter, AppProjection, live_space_cwd};
 use herdr_workspace::snapshot::{
     ApplyOutcome, Event, EventKind, TerminalSnapshot, snapshot_from_list, snapshot_from_subscribe,
 };
@@ -483,6 +483,10 @@ impl MainWindow {
         self.observe_status_transitions();
         self.prune_dead_panes();
         self.recompute_projection(window);
+        self.sync_attached_directories(cx);
+        if self.changes_open && self.active_repo_dir() != self.changes_repo {
+            self.refresh_changes(cx);
+        }
         self.reconcile_attachments(window, cx);
         cx.notify();
     }
@@ -655,11 +659,6 @@ impl MainWindow {
                 let space_id = Uuid::new_v4().to_string();
                 let mut space = Space::new(&space_id, base_name);
                 space.machine.clone_from(&machine);
-                space.worktree = terms
-                    .first()
-                    .map(|t| t.cwd.trim())
-                    .filter(|cwd| !cwd.is_empty())
-                    .map(Worktree::new);
                 for (idx, term) in terms.iter().enumerate() {
                     space.push_tab(Tab::single(
                         Uuid::new_v4().to_string(),
@@ -713,9 +712,6 @@ impl MainWindow {
                         "1",
                         record.address.clone(),
                     ));
-                    if !record.cwd.trim().is_empty() {
-                        space.worktree = Some(Worktree::new(record.cwd));
-                    }
                     let mut doc = win.doc.clone();
                     if doc.push_space(space).is_ok() {
                         doc.active_space = Some(space_id);
@@ -1064,12 +1060,27 @@ impl MainWindow {
         cx.notify();
     }
 
+    fn sync_attached_directories(&self, cx: &mut Context<Self>) {
+        let home: Option<std::path::PathBuf> = std::env::var_os("HOME").map(Into::into);
+        for (addr, tv) in &self.panes {
+            if let Some(term) = self.snapshot.terminal(addr)
+                && !term.cwd.trim().is_empty()
+            {
+                let cwd = term.cwd.clone();
+                let home = home.clone();
+                tv.update(cx, |view, _| view.set_directory(cwd, home));
+            }
+        }
+    }
+
     fn on_tick(&mut self, cx: &mut Context<Self>) {
         if let Some(collector) = &self.collector
             && let Some(pub_snap) = collector.latest()
             && pub_snap.target_id == self.epoch
+            && self.sidebar_entries != pub_snap.entries
         {
             self.sidebar_entries = pub_snap.entries.clone();
+            cx.notify();
         }
 
         let visible_panes: Vec<String> = self
@@ -1135,18 +1146,7 @@ impl MainWindow {
             .spaces()
             .iter()
             .map(|space| {
-                let checkout_path = space
-                    .worktree
-                    .as_ref()
-                    .map(|w| w.checkout_path.clone())
-                    .or_else(|| {
-                        space
-                            .all_panes()
-                            .first()
-                            .and_then(|addr| self.snapshot.terminal(addr))
-                            .map(|t| t.cwd.clone())
-                    })
-                    .unwrap_or_default();
+                let checkout_path = live_space_cwd(space, &self.snapshot).unwrap_or_default();
                 let pane_snapshot = |addr: &str| PaneSnapshot {
                     id: addr.to_owned(),
                     terminal_id: addr.to_owned(),
@@ -1216,18 +1216,9 @@ impl MainWindow {
     }
 
     fn active_repo_dir(&self) -> Option<String> {
-        let active = self.projection.active_space()?;
-        if let Some(wt) = &active.worktree
-            && !wt.checkout_path.is_empty()
-        {
-            return Some(wt.checkout_path.clone());
-        }
-        active
-            .focused_pane
-            .as_deref()
-            .and_then(|addr| self.snapshot.terminal(addr))
-            .map(|t| t.cwd.clone())
-            .filter(|cwd| !cwd.is_empty())
+        let active_id = self.doc.active_space.as_deref()?;
+        let space = self.doc.space(active_id)?;
+        live_space_cwd(space, &self.snapshot)
     }
 
     fn refresh_changes(&mut self, cx: &mut Context<Self>) {
@@ -1543,15 +1534,13 @@ impl MainWindow {
                                     derive_space_name(&name, &rec.cwd, clean_machine.as_deref())
                                         .unwrap_or_else(|| "Workspace".into());
                                 let mut space = Space::new(&id, title);
+                                space.custom_name = !name.trim().is_empty();
                                 space.push_tab(Tab::single(
                                     Uuid::new_v4().to_string(),
                                     "1",
                                     rec.address,
                                 ));
                                 space.machine = clean_machine;
-                                if !rec.cwd.trim().is_empty() {
-                                    space.worktree = Some(Worktree::new(rec.cwd));
-                                }
                                 let mut next = win.doc.clone();
                                 if next.push_space(space).is_ok() {
                                     next.active_space = Some(id);
@@ -1581,6 +1570,7 @@ impl MainWindow {
                     let mut next = self.doc.clone();
                     if let Some(space) = next.space_mut(&space_id) {
                         space.name = name.trim().to_owned();
+                        space.custom_name = true;
                         self.doc = next.clone();
                         self.recompute_projection(window);
                         self.persist_doc(next, cx);
@@ -1910,9 +1900,6 @@ impl MainWindow {
                     let mut space = Space::new(&space_id, title);
                     space.push_tab(Tab::single(Uuid::new_v4().to_string(), "1", address));
                     space.machine = machine;
-                    if !term.cwd.trim().is_empty() {
-                        space.worktree = Some(Worktree::new(term.cwd));
-                    }
                     let mut next = self.doc.clone();
                     if next.push_space(space).is_ok() {
                         next.active_space = Some(space_id);
@@ -2674,9 +2661,6 @@ impl MainWindow {
                     let mut space = Space::new(&id, title);
                     space.push_tab(Tab::single(Uuid::new_v4().to_string(), "1", rec.address));
                     space.machine = machine;
-                    if !rec.cwd.trim().is_empty() {
-                        space.worktree = Some(Worktree::new(rec.cwd));
-                    }
                     let mut next = win.doc.clone();
                     if next.push_space(space).is_ok() {
                         next.active_space = Some(id);

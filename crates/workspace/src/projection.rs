@@ -91,6 +91,7 @@ pub struct SpaceProjection {
     pub name: String,
     pub machine: Option<String>,
     pub worktree: Option<Worktree>,
+    pub cwd: String,
     pub is_active: bool,
     pub active_tab_id: Option<String>,
     pub tabs: Vec<TabProjection>,
@@ -252,12 +253,85 @@ impl AppProjection {
     }
 }
 
+fn path_basename(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        return Some("/".to_owned());
+    }
+    stripped
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Resolves the active working directory of `space` from pinned worktree metadata
+/// or live terminal snapshots (active pane focus -> active tab panes -> all panes -> fallback worktree).
+#[must_use]
+pub fn live_space_cwd(space: &Space, snapshot: &TerminalSnapshot) -> Option<String> {
+    if let Some(wt) = &space.worktree
+        && wt.is_pinned()
+        && !wt.checkout_path.trim().is_empty()
+    {
+        return Some(wt.checkout_path.clone());
+    }
+    let active_layout = space.active_layout();
+    for addr in active_layout
+        .focus()
+        .into_iter()
+        .chain(active_layout.panes())
+        .chain(space.all_panes())
+    {
+        if let Some(term) = snapshot.terminal(addr)
+            && !term.cwd.trim().is_empty()
+        {
+            return Some(term.cwd.clone());
+        }
+    }
+    space
+        .worktree
+        .as_ref()
+        .map(|w| w.checkout_path.clone())
+        .filter(|p| !p.trim().is_empty())
+}
+
+fn resolved_space_name(space: &Space, live_cwd: Option<&str>) -> String {
+    let fallback = if space.name.trim().is_empty() {
+        space.id.as_str()
+    } else {
+        space.name.as_str()
+    };
+    if space.custom_name {
+        return fallback.to_owned();
+    }
+    if let Some(wt) = &space.worktree
+        && !wt.checkout_path.trim().is_empty()
+        && !space.name.trim().is_empty()
+        && path_basename(&wt.checkout_path)
+            .is_some_and(|base| !base.eq_ignore_ascii_case(space.name.trim()))
+    {
+        return space.name.clone();
+    }
+    if let Some(cwd) = live_cwd
+        && let Some(base) = path_basename(cwd)
+    {
+        return base;
+    }
+    fallback.to_owned()
+}
+
 fn project_space(
     space: &Space,
     active_space: Option<&str>,
     snapshot: &TerminalSnapshot,
     unread_addresses: &[String],
 ) -> SpaceProjection {
+    let live_cwd = live_space_cwd(space, snapshot);
+    let display_name = resolved_space_name(space, live_cwd.as_deref());
     let active_layout = space.active_layout();
     let focused = active_layout.focus().map(str::to_owned);
     let zoomed = active_layout
@@ -351,7 +425,7 @@ fn project_space(
                     .or_else(|| tab.layout.panes().first().copied());
                 let detail = primary_addr
                     .and_then(|addr| snapshot.terminal(addr))
-                    .and_then(|term| tab_detail(term, &space.name));
+                    .and_then(|term| tab_detail(term, &display_name));
                 TabProjection {
                     id: tab.id.clone(),
                     name,
@@ -371,7 +445,7 @@ fn project_space(
             .or_else(|| space.layout.panes().first().copied());
         let detail = primary_addr
             .and_then(|addr| snapshot.terminal(addr))
-            .and_then(|term| tab_detail(term, &space.name));
+            .and_then(|term| tab_detail(term, &display_name));
         vec![TabProjection {
             id: space.id.clone(),
             name: "1".into(),
@@ -387,13 +461,10 @@ fn project_space(
     let representative = representative_state(states.iter());
     SpaceProjection {
         id: space.id.clone(),
-        name: if space.name.trim().is_empty() {
-            space.id.clone()
-        } else {
-            space.name.clone()
-        },
+        name: display_name,
         machine: space.machine.clone(),
         worktree: space.worktree.clone(),
+        cwd: live_cwd.unwrap_or_default(),
         is_active: active_space == Some(space.id.as_str()),
         active_tab_id,
         tabs,
@@ -628,5 +699,74 @@ mod tests {
         assert_eq!(proj.spaces[0].counts.working, 1);
         assert_eq!(proj.agents[0].space_name.as_deref(), Some("Work"));
         assert_eq!(proj.agents[1].space_name.as_deref(), Some("Work"));
+    }
+
+    #[test]
+    fn auto_named_space_tracks_live_cwd_across_cd() {
+        let s_plain = Space::single("s1", "coze-loop-frontend", "t1");
+        let mut s_legacy = Space::single("s2", "coze-loop-frontend", "t2");
+        s_legacy.worktree = Some(Worktree::new("/work/coze-loop-frontend"));
+        let mut doc = WorkspaceDoc::new();
+        doc.push_space(s_plain).unwrap();
+        doc.push_space(s_legacy).unwrap();
+        doc.active_space = Some("s1".into());
+
+        let mut t1 = agent_terminal("t1", "idle", "codex");
+        t1.cwd = "/work/fornax_workspace".into();
+        t1.reported = false;
+        t1.status = None;
+        let mut t2 = Terminal::live("t2");
+        t2.cwd = "/work/fornax_workspace".into();
+
+        let snapshot = snapshot_from_terminals(vec![t1, t2]).unwrap();
+        let proj = AppProjection::build(&doc, &snapshot, &[]);
+        assert_eq!(proj.spaces[0].name, "fornax_workspace");
+        assert_eq!(proj.spaces[0].cwd, "/work/fornax_workspace");
+        assert_eq!(proj.spaces[0].tabs[0].detail, None);
+        assert_eq!(proj.spaces[1].name, "fornax_workspace");
+        assert_eq!(proj.spaces[1].cwd, "/work/fornax_workspace");
+    }
+
+    #[test]
+    fn agent_projection_inherits_updated_space_name_and_custom_name_stays_fixed() {
+        let mut custom = Space::single("s1", "My Custom Space", "t1");
+        custom.custom_name = true;
+        let auto = Space::single("s2", "old-dir", "t2");
+        let mut doc = WorkspaceDoc::new();
+        doc.push_space(custom).unwrap();
+        doc.push_space(auto).unwrap();
+
+        let mut t1 = agent_terminal("t1", "working", "claude");
+        t1.cwd = "/work/fornax_workspace".into();
+        let mut t2 = agent_terminal("t2", "idle", "codex");
+        t2.cwd = "/work/fornax_workspace".into();
+        let snapshot = snapshot_from_terminals(vec![t1, t2]).unwrap();
+
+        let proj = AppProjection::build(&doc, &snapshot, &[]);
+        assert_eq!(proj.spaces[0].name, "My Custom Space");
+        assert_eq!(proj.spaces[0].cwd, "/work/fornax_workspace");
+        assert_eq!(proj.spaces[1].name, "fornax_workspace");
+        assert_eq!(proj.spaces[1].cwd, "/work/fornax_workspace");
+        assert!(
+            proj.agents
+                .iter()
+                .any(|a| a.address == "t2" && a.space_name.as_deref() == Some("fornax_workspace"))
+        );
+    }
+
+    #[test]
+    fn legacy_manually_renamed_space_preserves_name_while_cwd_updates() {
+        let mut legacy = Space::single("s1", "Frontend", "t1");
+        legacy.worktree = Some(Worktree::new("/work/coze-loop-frontend"));
+        let mut doc = WorkspaceDoc::new();
+        doc.push_space(legacy).unwrap();
+
+        let mut t1 = Terminal::live("t1");
+        t1.cwd = "/work/fornax_workspace".into();
+        let snapshot = snapshot_from_terminals(vec![t1]).unwrap();
+
+        let proj = AppProjection::build(&doc, &snapshot, &[]);
+        assert_eq!(proj.spaces[0].name, "Frontend");
+        assert_eq!(proj.spaces[0].cwd, "/work/fornax_workspace");
     }
 }

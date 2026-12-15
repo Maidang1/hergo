@@ -115,11 +115,15 @@ fn space_row(
         .get(&space.id)
         .map(info_summary)
         .unwrap_or_else(|| {
-            space
-                .worktree
-                .as_ref()
-                .map(|w| w.checkout_path.clone())
-                .unwrap_or_default()
+            if !space.cwd.is_empty() {
+                space.cwd.clone()
+            } else {
+                space
+                    .worktree
+                    .as_ref()
+                    .map(|w| w.checkout_path.clone())
+                    .unwrap_or_default()
+            }
         });
     let tooltip = format!(
         "{} · {}{}",
@@ -701,7 +705,7 @@ pub fn render(
             .as_ref()
             .map(|w| w.checkout_path.as_str())
             .unwrap_or("");
-        if matches_query(&[&space.name, info_branch, wt_path]) {
+        if matches_query(&[&space.name, info_branch, &space.cwd, wt_path]) {
             filtered_spaces.push(space);
         }
     }

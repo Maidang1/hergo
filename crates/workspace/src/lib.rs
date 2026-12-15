@@ -13,3 +13,5 @@ pub mod status;
 pub mod terminal;
 pub mod toasts;
 pub mod tree;
+
+pub use projection::live_space_cwd;

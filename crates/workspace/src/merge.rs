@@ -197,6 +197,19 @@ fn merge_space(
         });
     }
 
+    let (custom_name, conflicted) = field(
+        base.map(|space| &space.custom_name),
+        &ours.custom_name,
+        &theirs.custom_name,
+    );
+    merged.custom_name = custom_name;
+    if conflicted {
+        report.conflicts.push(MergeConflict::SpaceField {
+            id: ours.id.clone(),
+            field: "custom_name",
+        });
+    }
+
     let (machine, conflicted) = field(
         base.map(|space| &space.machine),
         &ours.machine,

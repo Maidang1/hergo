@@ -32,6 +32,11 @@ pub const MAX_DOC_BYTES: usize = 1024 * 1024;
 /// The schema this build reads and writes.
 pub const SCHEMA: u32 = 1;
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Everything the app remembers between launches.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceDoc {
@@ -85,6 +90,9 @@ pub struct Space {
     pub id: String,
     #[serde(default)]
     pub name: String,
+    /// Whether `name` was explicitly set by the user (and should not track live CWD).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub custom_name: bool,
     /// The machine whose terminals the space shows: `None` on this core,
     /// else the name the core uses for the machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,6 +135,13 @@ impl Worktree {
             repo_key: String::new(),
             linked: false,
         }
+    }
+
+    /// Whether this worktree represents an explicit/pinned Git checkout or linked worktree
+    /// rather than a transient initial-directory hint.
+    #[must_use]
+    pub fn is_pinned(&self) -> bool {
+        self.linked || !self.repo_root.trim().is_empty() || !self.repo_key.trim().is_empty()
     }
 }
 
@@ -407,6 +422,7 @@ impl Space {
         Self {
             id: id.into(),
             name: name.into(),
+            custom_name: false,
             machine: None,
             worktree: None,
             layout: Layout::empty(),
