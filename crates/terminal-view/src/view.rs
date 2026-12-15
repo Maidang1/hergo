@@ -1,0 +1,845 @@
+use crate::{
+    colors::TerminalColors,
+    copy_mode::CopyMode,
+    element::TerminalElement,
+    find::FindState,
+    keys::{encode_key, encode_paste, encode_wheel},
+    links::{LinkTarget, detect_links},
+    session::{GridSize, TerminalSession},
+    text::{InputBuffer, TextSnapshot},
+};
+use alacritty_terminal::{
+    event::{Event, WindowSize},
+    grid::{Dimensions, Scroll},
+    index::{Column, Line, Point as TermPoint, Side},
+    selection::{Selection, SelectionType},
+    term::TermMode,
+    vte::ansi::{Color as AnsiColor, NamedColor, Rgb},
+};
+use gpui::{
+    App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
+    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollDelta, ScrollEvent, ShapedLine, Subscription, Task, Window, div, prelude::*, px,
+};
+use herdr_core_client::{AttachStream, Display};
+use herdr_prefs::Settings;
+use std::{
+    collections::BTreeSet,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug)]
+pub enum TerminalEvent {
+    Title(String),
+    Bell,
+    Closed,
+    Copied(String),
+    OpenLink(LinkTarget),
+}
+impl EventEmitter<TerminalEvent> for TerminalView {}
+
+/// Put this value in a GPUI Entity. Every mutation and all parsing occur on the
+/// UI thread; the attach client handles socket IO on its own Tokio runtime.
+pub struct TerminalView {
+    pub(crate) session: TerminalSession,
+    pub(crate) settings: Settings,
+    pub(crate) colors: TerminalColors,
+    pub(crate) focus: FocusHandle,
+    pub(crate) find: FindState,
+    pub(crate) copy_mode: Option<CopyMode>,
+    pub(crate) input: InputBuffer,
+    pub(crate) bounds: Bounds<Pixels>,
+    pub(crate) cell: gpui::Size<Pixels>,
+    pub(crate) input_origin: Point<Pixels>,
+    pub(crate) input_layout: Option<ShapedLine>,
+    pub(crate) focused: bool,
+    pub(crate) blink_on: bool,
+    pub(crate) blink_at: Instant,
+    pub(crate) copied_until: Option<Instant>,
+    pub(crate) hover_points: BTreeSet<TermPoint>,
+    pub(crate) hover_target: Option<LinkTarget>,
+    pub(crate) cwd: PathBuf,
+    pub(crate) home: Option<PathBuf>,
+    dragging: bool,
+    scroll_remainder: f32,
+    prefix: Option<Keystroke>,
+    pub(crate) prefix_pending: bool,
+    last_display: Option<Display>,
+    _timer: Task<()>,
+    _subscriptions: Vec<Subscription>,
+}
+impl TerminalView {
+    pub fn new(
+        stream: AttachStream,
+        settings: Settings,
+        colors: TerminalColors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(Some(stream), settings, colors, window, cx)
+    }
+    pub fn preview(
+        settings: Settings,
+        colors: TerminalColors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(None, settings, colors, window, cx)
+    }
+    fn build(
+        stream: Option<AttachStream>,
+        settings: Settings,
+        colors: TerminalColors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        let subscriptions = vec![
+            cx.on_focus(&focus, window, |view, window, cx| {
+                view.sync_focus(window);
+                cx.notify();
+            }),
+            cx.on_blur(&focus, window, |view, window, cx| {
+                view.sync_focus(window);
+                cx.notify();
+            }),
+            cx.observe_window_activation(window, |view, window, cx| {
+                view.sync_focus(window);
+                cx.notify();
+            }),
+        ];
+        let timer = cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                if weak.update(cx, |view, cx| view.tick(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        let session = TerminalSession::new(stream, &settings);
+        session.focus(false);
+        Self {
+            session,
+            settings,
+            colors,
+            focus,
+            find: FindState::default(),
+            copy_mode: None,
+            input: InputBuffer::default(),
+            bounds: Bounds::default(),
+            cell: gpui::size(px(8.), px(16.)),
+            input_origin: Point::default(),
+            input_layout: None,
+            focused: false,
+            blink_on: true,
+            blink_at: Instant::now(),
+            copied_until: None,
+            hover_points: BTreeSet::new(),
+            hover_target: None,
+            cwd: PathBuf::new(),
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            dragging: false,
+            scroll_remainder: 0.,
+            prefix: Keystroke::parse("ctrl-b").ok(),
+            prefix_pending: false,
+            last_display: None,
+            _timer: timer,
+            _subscriptions: subscriptions,
+        }
+    }
+    /// The embedding workspace can install its configured prefix, or disable it
+    /// and call `enter_copy_mode` after handling Prefix+[ itself.
+    pub fn set_prefix(&mut self, prefix: Option<Keystroke>) {
+        self.prefix = prefix;
+        self.prefix_pending = false;
+    }
+    pub fn set_directory(&mut self, cwd: impl Into<PathBuf>, home: Option<PathBuf>) {
+        self.cwd = cwd.into();
+        self.home = home;
+    }
+    pub fn terminal(&self) -> &alacritty_terminal::Term<crate::session::EventProxy> {
+        &self.session.term
+    }
+    pub fn find_state(&self) -> &FindState {
+        &self.find
+    }
+    pub fn copy_state(&self) -> Option<&CopyMode> {
+        self.copy_mode.as_ref()
+    }
+    pub fn marked_text(&self) -> Option<&str> {
+        self.input
+            .marked
+            .as_ref()
+            .map(|r| &self.input.text[r.clone()])
+    }
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus, cx);
+    }
+    pub fn set_settings(
+        &mut self,
+        settings: Settings,
+        colors: TerminalColors,
+        cx: &mut Context<Self>,
+    ) {
+        self.session.apply_settings(&settings);
+        self.settings = settings;
+        self.colors = colors;
+        self.last_display = None;
+        self.reset_blink();
+        cx.notify();
+    }
+    pub fn feed(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.session.feed(bytes);
+        self.after_output(cx);
+        cx.notify();
+    }
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let was_closed = self.session.closed;
+        if self.session.poll() {
+            self.after_output(cx);
+            cx.notify();
+        }
+        if !was_closed && self.session.closed {
+            cx.emit(TerminalEvent::Closed);
+        }
+        let now = Instant::now();
+        if self.focused
+            && self.copy_mode.is_none()
+            && self.session.term.cursor_style().blinking
+            && now.duration_since(self.blink_at) >= Duration::from_millis(600)
+        {
+            self.blink_on = !self.blink_on;
+            self.blink_at = now;
+            cx.notify();
+        }
+        if self.copied_until.is_some_and(|until| now >= until) {
+            self.copied_until = None;
+            cx.notify();
+        }
+    }
+    fn after_output(&mut self, cx: &mut Context<Self>) {
+        for event in self.session.take_events() {
+            match event {
+                Event::PtyWrite(text) => {
+                    self.session.automatic(text.as_bytes());
+                }
+                Event::ColorRequest(index, format) => {
+                    if index < alacritty_terminal::term::color::COUNT {
+                        let color = if index < 256 {
+                            self.colors.resolve(
+                                AnsiColor::Indexed(index as u8),
+                                self.session.term.colors(),
+                            )
+                        } else {
+                            let n = match index {
+                                257 => NamedColor::Background,
+                                258 => NamedColor::Cursor,
+                                _ => NamedColor::Foreground,
+                            };
+                            self.colors.default_color(n, self.session.term.colors())
+                        };
+                        self.session.automatic(
+                            format(Rgb {
+                                r: color.r,
+                                g: color.g,
+                                b: color.b,
+                            })
+                            .as_bytes(),
+                        );
+                    }
+                }
+                Event::TextAreaSizeRequest(format) => {
+                    self.session.automatic(
+                        format(WindowSize {
+                            num_lines: self.session.term.screen_lines() as u16,
+                            num_cols: self.session.term.columns() as u16,
+                            cell_width: f32::from(self.cell.width).round() as u16,
+                            cell_height: f32::from(self.cell.height).round() as u16,
+                        })
+                        .as_bytes(),
+                    );
+                }
+                Event::Title(title) => cx.emit(TerminalEvent::Title(title)),
+                Event::ResetTitle => cx.emit(TerminalEvent::Title(String::new())),
+                Event::Bell => cx.emit(TerminalEvent::Bell),
+                Event::ClipboardStore(_, text) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text))
+                }
+                // Remote clipboard reads require a separate user gesture.
+                _ => {}
+            }
+        }
+        if self.find.open {
+            self.refresh_find(false);
+        }
+        self.hover_points.clear();
+        self.hover_target = None;
+    }
+    pub(crate) fn sync_focus(&mut self, window: &Window) {
+        let focused = self.focus.is_focused(window) && window.is_window_active();
+        if focused != self.focused {
+            self.focused = focused;
+            self.session.term.is_focused = focused;
+            self.session.focus(focused);
+            if !focused {
+                self.prefix_pending = false;
+            }
+            self.reset_blink();
+        }
+    }
+    pub(crate) fn reset_blink(&mut self) {
+        self.blink_on = true;
+        self.blink_at = Instant::now();
+    }
+    pub(crate) fn configure(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        cell: gpui::Size<Pixels>,
+        window: &Window,
+    ) {
+        self.bounds = bounds;
+        self.cell = cell;
+        self.sync_focus(window);
+        let cols = (bounds.size.width / cell.width)
+            .floor()
+            .clamp(2., u16::MAX as f32) as u16;
+        let rows = (bounds.size.height / cell.height)
+            .floor()
+            .clamp(1., u16::MAX as f32) as u16;
+        self.session.fit(GridSize::new(cols, rows));
+        let dynamic = self.session.term.colors();
+        let display = Display {
+            fg: Some(
+                self.colors
+                    .default_color(NamedColor::Foreground, dynamic)
+                    .to_css(),
+            ),
+            bg: Some(
+                self.colors
+                    .default_color(NamedColor::Background, dynamic)
+                    .to_css(),
+            ),
+            cursor: Some(
+                self.colors
+                    .default_color(NamedColor::Cursor, dynamic)
+                    .to_css(),
+            ),
+            cell: Some([
+                (f32::from(cell.width) * window.scale_factor())
+                    .round()
+                    .max(1.) as u32,
+                (f32::from(cell.height) * window.scale_factor())
+                    .round()
+                    .max(1.) as u32,
+            ]),
+        };
+        if self.last_display.as_ref() != Some(&display) {
+            self.session.display(&display);
+            self.last_display = Some(display);
+        }
+    }
+    pub(crate) fn send(&mut self, bytes: &[u8]) {
+        self.session.write(bytes);
+        self.session.term.scroll_display(Scroll::Bottom);
+        self.session.term.selection = None;
+        self.reset_blink();
+    }
+    pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.find.open || self.copy_mode.as_ref().is_some_and(|s| s.editing_search) {
+            self.input
+                .replace(None, &text.replace(['\r', '\n'], " "), false, None);
+            self.local_input_changed();
+        } else if self.copy_mode.is_none() {
+            self.send(&encode_paste(
+                text,
+                self.session.term.mode().contains(TermMode::BRACKETED_PASTE),
+            ));
+        }
+        cx.notify();
+    }
+    pub fn open_find(&mut self, cx: &mut Context<Self>) {
+        self.copy_mode = None;
+        self.prefix_pending = false;
+        self.find.open = true;
+        self.input.set(self.find.query.clone(), true);
+        self.refresh_find(true);
+        cx.notify();
+    }
+    pub fn close_find(&mut self, cx: &mut Context<Self>) {
+        self.find.close();
+        self.input = InputBuffer::default();
+        cx.notify();
+    }
+    pub fn find_step(&mut self, newer: bool, cx: &mut Context<Self>) {
+        self.find.step(newer);
+        self.reveal_match();
+        cx.notify();
+    }
+    fn refresh_find(&mut self, reveal: bool) {
+        self.find.search(
+            TextSnapshot::capture(&self.session.term),
+            self.find.query.clone(),
+        );
+        if reveal {
+            self.reveal_match();
+        }
+    }
+    fn reveal_match(&mut self) {
+        if let Some(m) = self.find.selected.and_then(|i| self.find.matches.get(i))
+            && let Some(point) = self.find.snapshot.lines[m.line].points.get(m.chars.start)
+        {
+            let target = (-point.line.0).max(0) as usize;
+            let delta = target as i32 - self.session.term.grid().display_offset() as i32;
+            self.session.term.scroll_display(Scroll::Delta(delta));
+        }
+    }
+    pub(crate) fn local_input_changed(&mut self) {
+        if self.find.open {
+            self.find.search(
+                TextSnapshot::capture(&self.session.term),
+                self.input.text.clone(),
+            );
+            self.reveal_match();
+        } else if let Some(mode) = &mut self.copy_mode {
+            mode.query = self.input.text.clone();
+        }
+    }
+    pub fn enter_copy_mode(&mut self, cx: &mut Context<Self>) {
+        self.find.close();
+        self.input = InputBuffer::default();
+        self.copy_mode = Some(CopyMode::new(
+            &TextSnapshot::capture(&self.session.term).plain_text(),
+        ));
+        self.prefix_pending = false;
+        cx.notify();
+    }
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        let text = if let Some(mode) = &self.copy_mode {
+            Some(mode.selected_text())
+        } else if self.find.open {
+            Some(self.input.text[self.input.selection.clone()].into())
+        } else {
+            self.session.term.selection_to_string()
+        };
+        if let Some(text) = text
+            && !text.is_empty()
+        {
+            self.copy_text(text, cx);
+        }
+    }
+    fn copy_text(&mut self, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        self.copied_until = Some(Instant::now() + Duration::from_millis(1500));
+        cx.emit(TerminalEvent::Copied(text));
+        cx.notify();
+    }
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        let m = key.modifiers;
+        let name = key.key.as_str();
+        // IME owns all keys until its marked text has committed or been cancelled.
+        if self.input.marked.is_some() {
+            return;
+        }
+        let command = if cfg!(target_os = "macos") {
+            m.platform
+        } else {
+            m.control && m.shift
+        };
+        let mut handled = true;
+        if command && name == "f" {
+            self.open_find(cx);
+        } else if command && name == "c" {
+            self.copy(cx);
+        } else if command && name == "v" {
+            if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                self.paste_text(&text, cx);
+            }
+        } else if self.find.open || self.copy_mode.as_ref().is_some_and(|s| s.editing_search) {
+            match name {
+                "escape" | "esc" => {
+                    if self.find.open {
+                        self.close_find(cx);
+                    } else {
+                        self.copy_mode.as_mut().unwrap().editing_search = false;
+                        self.input = InputBuffer::default();
+                    }
+                }
+                "enter" => {
+                    if self.find.open {
+                        self.find_step(m.shift, cx);
+                    } else {
+                        let mode = self.copy_mode.as_mut().unwrap();
+                        mode.editing_search = false;
+                        mode.search(mode.reverse);
+                        self.input = InputBuffer::default();
+                    }
+                }
+                "backspace" => {
+                    self.input.backspace();
+                    self.local_input_changed();
+                }
+                "a" if command => self.input.selection = 0..self.input.text.len(),
+                "left" | "right" | "home" | "end" => self.move_input_cursor(name, m.shift),
+                _ => handled = false,
+            }
+        } else if self.copy_mode.is_some() {
+            let logical = if m.control {
+                format!("ctrl-{name}")
+            } else if m.shift && name.len() == 1 {
+                name.to_uppercase()
+            } else {
+                name.into()
+            };
+            let mode = self.copy_mode.as_mut().unwrap();
+            let outcome = mode.key(&logical);
+            if mode.editing_search {
+                self.input.set(mode.query.clone(), true);
+            }
+            if outcome.copy {
+                self.copy(cx);
+            }
+            if outcome.exit {
+                self.copy_mode = None;
+            }
+        } else if self.prefix_pending {
+            self.prefix_pending = false;
+            if name == "[" && !m.control && !m.platform {
+                self.enter_copy_mode(cx);
+            } else {
+                if let Some(prefix) = &self.prefix
+                    && let Some(bytes) = encode_key(
+                        prefix,
+                        *self.session.term.mode(),
+                        cfg!(target_os = "macos"),
+                        self.settings.option_as_alt,
+                    )
+                {
+                    self.send(&bytes);
+                }
+                if self
+                    .prefix
+                    .as_ref()
+                    .is_none_or(|p| p.key != key.key || p.modifiers != key.modifiers)
+                {
+                    if let Some(bytes) = encode_key(
+                        key,
+                        *self.session.term.mode(),
+                        cfg!(target_os = "macos"),
+                        self.settings.option_as_alt,
+                    ) {
+                        self.send(&bytes);
+                    } else {
+                        handled = false;
+                    }
+                }
+            }
+        } else if self
+            .prefix
+            .as_ref()
+            .is_some_and(|p| p.key == key.key && p.modifiers == key.modifiers)
+        {
+            self.prefix_pending = true;
+        } else if let Some(bytes) = encode_key(
+            key,
+            *self.session.term.mode(),
+            cfg!(target_os = "macos"),
+            self.settings.option_as_alt,
+        ) {
+            self.send(&bytes);
+        } else {
+            handled = false;
+        }
+        if handled {
+            cx.stop_propagation();
+            window.prevent_default();
+            window.notify_text_input_changed(&self.focus);
+            cx.notify();
+        }
+    }
+    fn move_input_cursor(&mut self, key: &str, shift: bool) {
+        self.input.move_cursor(key, shift);
+    }
+    fn grid_point(&self, position: Point<Pixels>) -> (TermPoint, Side) {
+        let x = ((position.x - self.bounds.left()) / self.cell.width).max(0.);
+        let y = ((position.y - self.bounds.top()) / self.cell.height).max(0.);
+        let col = (x.floor() as usize).min(self.session.term.columns() - 1);
+        let row = (y.floor() as usize).min(self.session.term.screen_lines() - 1) as i32
+            - self.session.term.grid().display_offset() as i32;
+        (
+            TermPoint::new(Line(row), Column(col)),
+            if x.fract() < 0.5 {
+                Side::Left
+            } else {
+                Side::Right
+            },
+        )
+    }
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if self.copy_mode.is_some() {
+            return;
+        }
+        if event.modifiers.platform {
+            self.update_hover(event.position);
+            if let Some(target) = self.hover_target.clone() {
+                match &target {
+                    LinkTarget::Url(url) => cx.open_url(url),
+                    LinkTarget::Path { path, .. } => cx.open_with_system(path),
+                }
+                cx.emit(TerminalEvent::OpenLink(target));
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if self.find.open {
+            self.close_find(cx);
+        }
+        let (point, side) = self.grid_point(event.position);
+        let kind = match event.click_count {
+            2 => SelectionType::Semantic,
+            3.. => SelectionType::Lines,
+            _ => SelectionType::Simple,
+        };
+        if event.modifiers.shift
+            && let Some(selection) = &mut self.session.term.selection
+        {
+            selection.update(point, side);
+        } else {
+            self.session.term.selection = Some(Selection::new(kind, point, side));
+        }
+        self.dragging = true;
+        cx.stop_propagation();
+        cx.notify();
+    }
+    fn mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.copy_mode.is_some() {
+            return;
+        }
+        if self.dragging {
+            if event.position.y < self.bounds.top() {
+                self.session.term.scroll_display(Scroll::Delta(1));
+            } else if event.position.y > self.bounds.bottom() {
+                self.session.term.scroll_display(Scroll::Delta(-1));
+            }
+            let (point, side) = self.grid_point(event.position);
+            if let Some(selection) = &mut self.session.term.selection {
+                selection.update(point, side);
+            }
+            cx.notify();
+        } else {
+            let old = self.hover_target.clone();
+            if self.bounds.contains(&event.position) {
+                self.update_hover(event.position);
+            } else {
+                self.hover_points.clear();
+                self.hover_target = None;
+            }
+            if old != self.hover_target {
+                cx.notify();
+            }
+        }
+    }
+    pub(crate) fn mouse_move_outside(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.bounds.contains(&event.position) {
+            if self.dragging {
+                self.mouse_move(event, window, cx);
+            } else if self.hover_target.take().is_some() {
+                self.hover_points.clear();
+                cx.notify();
+            }
+        }
+    }
+    fn mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.dragging {
+            self.dragging = false;
+            if self.settings.copy_on_select {
+                self.copy(cx);
+            }
+            cx.notify();
+        }
+    }
+    fn update_hover(&mut self, position: Point<Pixels>) {
+        self.hover_points.clear();
+        self.hover_target = None;
+        let (point, _) = self.grid_point(position);
+        if let Some(link) = self.session.term.grid()[point].hyperlink() {
+            for indexed in self.session.term.grid().display_iter() {
+                if indexed.cell.hyperlink().as_ref() == Some(&link) {
+                    self.hover_points.insert(indexed.point);
+                }
+            }
+            self.hover_target = Some(LinkTarget::Url(link.uri().into()));
+            return;
+        }
+        let snapshot = TextSnapshot::at_point(&self.session.term, point);
+        for line in &snapshot.lines {
+            let Some(index) = line.points.iter().position(|p| {
+                *p == point
+                    || (p.line == point.line
+                        && p.column.0 + 1 == point.column.0
+                        && self.session.term.grid()[*p]
+                            .flags
+                            .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR))
+            }) else {
+                continue;
+            };
+            let byte = line
+                .text
+                .char_indices()
+                .nth(index)
+                .map_or(line.text.len(), |(i, _)| i);
+            for link in detect_links(&line.text, &self.cwd, self.home.as_deref()) {
+                if link.bytes.contains(&byte) {
+                    let start = line.text[..link.bytes.start].chars().count();
+                    let end = start + line.text[link.bytes.clone()].chars().count();
+                    self.hover_points
+                        .extend(line.points[start..end].iter().copied());
+                    self.hover_target = Some(link.target);
+                    return;
+                }
+            }
+        }
+    }
+    fn scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let delta = match event.delta {
+            ScrollDelta::Pixels(p) => {
+                let v = if p.y == px(0.) { p.x } else { p.y };
+                v / self.cell.height
+            }
+            ScrollDelta::Lines(p) => {
+                if p.y == 0. {
+                    p.x
+                } else {
+                    p.y
+                }
+            }
+        };
+        if !delta.is_finite() {
+            return;
+        }
+        self.scroll_remainder += delta;
+        let rows = self.scroll_remainder.trunc().clamp(-1000., 1000.) as i32;
+        self.scroll_remainder -= rows as f32;
+        if rows == 0 {
+            return;
+        }
+        if let Some(mode) = &mut self.copy_mode {
+            mode.row = (mode.row as i32 - rows).clamp(0, mode.lines.len() as i32 - 1) as usize;
+        } else if self.session.term.mode().intersects(TermMode::MOUSE_MODE)
+            && !event.modifiers.shift
+            && !self.find.open
+            && !self.dragging
+        {
+            let (point, _) = self.grid_point(event.position);
+            let row =
+                (point.line.0 + self.session.term.grid().display_offset() as i32).max(0) as usize;
+            let bytes = encode_wheel(
+                rows > 0,
+                point.column.0,
+                row,
+                event.modifiers,
+                *self.session.term.mode(),
+            );
+            self.session
+                .write(&bytes.repeat(rows.unsigned_abs() as usize));
+        } else if self
+            .session
+            .term
+            .mode()
+            .contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
+            && !event.modifiers.shift
+            && !self.find.open
+        {
+            let key = Keystroke::parse(if rows > 0 { "up" } else { "down" }).unwrap();
+            if let Some(bytes) = encode_key(&key, *self.session.term.mode(), false, false) {
+                self.send(&bytes.repeat(rows.unsigned_abs() as usize));
+            }
+        } else {
+            self.session.term.scroll_display(Scroll::Delta(rows));
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+}
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+impl Render for TerminalView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .relative()
+            .overflow_hidden()
+            .key_context("Terminal")
+            .track_focus(&self.focus)
+            .cursor(if self.hover_target.is_some() {
+                gpui::CursorStyle::PointingHand
+            } else {
+                gpui::CursorStyle::IBeam
+            })
+            .on_key_down(cx.listener(Self::key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_scroll(cx.listener(Self::scroll))
+            .child(TerminalElement::new(cx.entity()))
+            .when(self.find.open, |root| root.child(self.find_bar(cx)))
+    }
+}
+impl TerminalView {
+    fn find_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = &self.colors.theme;
+        div()
+            .absolute()
+            .top(px(6.))
+            .right(px(8.))
+            .h(px(32.))
+            .max_w_full()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(10.))
+            .rounded(px(16.))
+            .bg(theme.surface.to_hsla())
+            .text_color(theme.text.to_hsla())
+            .text_size(px(13.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(crate::element::FindInputElement { view: cx.entity() })
+            .child(self.find.count_label())
+            .child(
+                div()
+                    .id("find-older")
+                    .cursor_pointer()
+                    .child("↑")
+                    .on_click(cx.listener(|v, _, _, cx| v.find_step(false, cx))),
+            )
+            .child(
+                div()
+                    .id("find-newer")
+                    .cursor_pointer()
+                    .child("↓")
+                    .on_click(cx.listener(|v, _, _, cx| v.find_step(true, cx))),
+            )
+            .child(
+                div()
+                    .id("find-close")
+                    .cursor_pointer()
+                    .child("×")
+                    .on_click(cx.listener(|v, _, _, cx| v.close_find(cx))),
+            )
+    }
+}

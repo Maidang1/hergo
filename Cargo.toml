@@ -1,0 +1,60 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/design",
+    "crates/prefs",
+    "crates/core-client",
+    "crates/workspace",
+    "crates/sidebar-info",
+    "crates/git-diff",
+    "crates/terminal-view",
+    "crates/ui",
+    "crates/app",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+gpui-component = "1.0.0"
+alacritty_terminal = "0.26"
+herdr-design = { path = "crates/design" }
+herdr-prefs = { path = "crates/prefs" }
+herdr-core-client = { path = "crates/core-client" }
+herdr-workspace = { path = "crates/workspace" }
+herdr-sidebar-info = { path = "crates/sidebar-info" }
+herdr-git-diff = { path = "crates/git-diff" }
+herdr-terminal-view = { path = "crates/terminal-view" }
+herdr-ui-views = { path = "crates/ui" }
+
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "process", "sync", "time", "macros", "signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rust-embed = "8"
+regex = "1"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4", "serde"] }
+dirs = "6"
+clap = { version = "4", features = ["derive"] }
+syntect = "5"
+unicode-width = "0.2"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+redundant_clone = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

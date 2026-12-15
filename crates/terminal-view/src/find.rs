@@ -1,0 +1,131 @@
+use crate::text::TextSnapshot;
+use regex::RegexBuilder;
+use std::ops::Range;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Match {
+    pub line: usize,
+    pub chars: Range<usize>,
+}
+
+/// Literal smart-case search, including overlapping matches. Regex is only
+/// used for Unicode case folding; metacharacters in the query are escaped.
+pub fn find_matches(lines: &[String], query: &str) -> Vec<Match> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let Ok(re) = RegexBuilder::new(&regex::escape(query))
+        .case_insensitive(!query.chars().any(char::is_uppercase))
+        .build()
+    else {
+        return Vec::new();
+    };
+    let mut matches = Vec::new();
+    for (line, text) in lines.iter().enumerate() {
+        let mut byte = 0;
+        let mut char_offset = 0;
+        while byte < text.len() {
+            let Some(m) = re.find_at(text, byte) else {
+                break;
+            };
+            let start = char_offset + text[byte..m.start()].chars().count();
+            matches.push(Match {
+                line,
+                chars: start..start + m.as_str().chars().count(),
+            });
+            byte = m.start() + text[m.start()..].chars().next().unwrap().len_utf8();
+            char_offset = start + 1;
+        }
+    }
+    matches
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FindState {
+    pub open: bool,
+    pub query: String,
+    pub matches: Vec<Match>,
+    pub selected: Option<usize>,
+    pub(crate) snapshot: TextSnapshot,
+}
+impl FindState {
+    pub fn search(&mut self, snapshot: TextSnapshot, query: String) {
+        let same = self.query == query;
+        let previous = self.selected.and_then(|i| self.matches.get(i)).cloned();
+        self.query = query;
+        self.matches = find_matches(
+            &snapshot
+                .lines
+                .iter()
+                .map(|l| l.text.clone())
+                .collect::<Vec<_>>(),
+            &self.query,
+        );
+        self.selected = if same {
+            previous.and_then(|p| self.matches.iter().position(|m| *m == p))
+        } else {
+            None
+        }
+        .or_else(|| self.matches.len().checked_sub(1));
+        self.snapshot = snapshot;
+    }
+    /// Enter goes toward older output; Shift+Enter toward newer output.
+    pub fn step(&mut self, newer: bool) {
+        if self.matches.is_empty() {
+            self.selected = None;
+            return;
+        }
+        let n = self.matches.len();
+        let i = self.selected.unwrap_or(n - 1);
+        self.selected = Some(if newer { (i + 1) % n } else { (i + n - 1) % n });
+    }
+    pub fn count_label(&self) -> String {
+        if self.query.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{}/{}",
+                self.selected.map_or(0, |i| i + 1),
+                self.matches.len()
+            )
+        }
+    }
+    pub fn close(&mut self) {
+        self.open = false;
+        self.matches.clear();
+        self.selected = None;
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn literal_smart_case_overlapping_unicode() {
+        let lines = vec!["中😀 Foo foo aaaa [x]".into()];
+        let m = find_matches(&lines, "foo");
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].chars, 3..6);
+        assert_eq!(find_matches(&lines, "Foo").len(), 1);
+        assert_eq!(find_matches(&lines, "aaa").len(), 2);
+        assert_eq!(find_matches(&lines, "[x]").len(), 1);
+        assert!(find_matches(&lines, "").is_empty());
+    }
+    #[test]
+    fn next_is_older_and_wraps() {
+        let mut s = FindState {
+            query: "x".into(),
+            matches: find_matches(&["x x x".into()], "x"),
+            selected: Some(2),
+            ..Default::default()
+        };
+        s.step(false);
+        assert_eq!(s.selected, Some(1));
+        s.step(true);
+        assert_eq!(s.count_label(), "3/3");
+        s.step(true);
+        assert_eq!(s.selected, Some(0));
+        s.close();
+        assert_eq!(s.query, "x");
+        assert!(s.matches.is_empty());
+    }
+}

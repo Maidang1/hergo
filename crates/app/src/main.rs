@@ -1,0 +1,337 @@
+//! Main binary entry point for `herdr-ui`: launches the GPUI desktop app and
+//! connects to `herdr-core` (`hc`) via the pure-Rust framed socket protocol.
+
+mod menus;
+mod notifications;
+mod supervisor;
+
+use std::sync::{Arc, Mutex};
+
+use clap::Parser;
+use gpui::{
+    App, Bounds, Size, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions, point,
+    prelude::*, px, size,
+};
+use herdr_core_client::CoreTarget;
+use herdr_prefs::Store as PrefsStore;
+use herdr_ui_views::window::{
+    AppPlatformHooks, MainWindow, MainWindowConfig, PlainWindow, PlainWindowConfig, WindowCoreEvent,
+};
+use supervisor::{CoreSupervisor, SupervisorEvent};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "herdr-ui",
+    version,
+    about = "Native GPUI desktop UI for herdr-core"
+)]
+struct CliArgs {
+    /// Start directly in plain local-shell mode without sidebar.
+    #[arg(long)]
+    plain: bool,
+    /// Connect to an explicit herdr-core socket or named pipe path.
+    #[arg(long)]
+    socket: Option<std::path::PathBuf>,
+    /// Named herdr-core session (`HC_SESSION`).
+    #[arg(long)]
+    session: Option<String>,
+    /// Explicit path to `hc` / `herdr-core` binary.
+    #[arg(long)]
+    hc_bin: Option<std::path::PathBuf>,
+    /// Connect only; do not auto-start `hc server`.
+    #[arg(long)]
+    connect: bool,
+}
+
+#[derive(Clone)]
+enum ActiveWindow {
+    Main(WindowHandle<MainWindow>),
+    Plain(WindowHandle<PlainWindow>),
+}
+
+#[derive(Default)]
+struct WindowRegistry {
+    windows: Vec<ActiveWindow>,
+    latest_lifecycle: Option<WindowCoreEvent>,
+}
+
+fn main() {
+    let args = CliArgs::parse();
+
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new(
+            "herdr_ui=info,herdr_ui_views=info,herdr_core_client=info,warn",
+        )
+    });
+    tracing_subscriber::fmt().with_env_filter(env_filter).init();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build Tokio runtime");
+    // Keep `runtime` owned on `main()`'s stack so it outlives the `run` startup callback.
+    let tokio_handle = runtime.handle().clone();
+
+    let prefs = Arc::new(PrefsStore::open_default().unwrap_or_else(|err| {
+        tracing::warn!("falling back to in-memory preferences: {err}");
+        PrefsStore::memory()
+    }));
+
+    let target = CoreTarget {
+        socket: args.socket,
+        session: args.session,
+        hc_bin: args.hc_bin,
+        connect_only: args.connect,
+    };
+    let start_plain = args.plain || prefs.settings().startup_mode == "plain";
+
+    gpui_platform::application()
+        .with_assets(herdr_design::Assets)
+        .run(move |cx: &mut App| {
+            gpui_component::init(cx);
+            menus::install_menus_and_keybindings(cx);
+
+            let (supervisor, mut event_rx) = CoreSupervisor::spawn(&tokio_handle, target.clone());
+            let registry = Arc::new(Mutex::new(WindowRegistry::default()));
+
+            let hooks = build_hooks(
+                tokio_handle.clone(),
+                target.clone(),
+                Arc::clone(&prefs),
+                supervisor,
+                Arc::clone(&registry),
+            );
+
+            if start_plain {
+                open_plain_window(
+                    cx,
+                    PlainWindowConfig {
+                        tokio: tokio_handle,
+                        target,
+                        prefs: Arc::clone(&prefs),
+                        hooks,
+                    },
+                    &registry,
+                );
+            } else {
+                open_main_window(
+                    cx,
+                    MainWindowConfig {
+                        tokio: tokio_handle,
+                        target,
+                        prefs: Arc::clone(&prefs),
+                        hooks,
+                    },
+                    &registry,
+                );
+            }
+
+            let registry_pump = Arc::clone(&registry);
+            cx.spawn(async move |cx| {
+                while let Some(ev) = event_rx.recv().await {
+                    let mapped = map_supervisor_event(ev);
+                    let snapshot = {
+                        let mut guard = registry_pump.lock().unwrap();
+                        if matches!(
+                            mapped,
+                            WindowCoreEvent::Connecting
+                                | WindowCoreEvent::Connected { .. }
+                                | WindowCoreEvent::Disconnected { .. }
+                        ) {
+                            guard.latest_lifecycle = Some(mapped.clone());
+                        }
+                        guard.windows.clone()
+                    };
+                    let mut had_stale = false;
+                    for win in snapshot {
+                        let res = match win {
+                            ActiveWindow::Main(handle) => {
+                                let m = mapped.clone();
+                                handle.update(cx, |main_win, window, cx| {
+                                    main_win.apply_core_event(m, window, cx);
+                                })
+                            }
+                            ActiveWindow::Plain(handle) => {
+                                let m = mapped.clone();
+                                handle.update(cx, |plain_win, window, cx| {
+                                    plain_win.apply_core_event(m, window, cx);
+                                })
+                            }
+                        };
+                        if res.is_err() {
+                            had_stale = true;
+                        }
+                    }
+                    if had_stale {
+                        let mut guard = registry_pump.lock().unwrap();
+                        guard.windows.retain(|win| match win {
+                            ActiveWindow::Main(h) => h.update(cx, |_, _, _| {}).is_ok(),
+                            ActiveWindow::Plain(h) => h.update(cx, |_, _, _| {}).is_ok(),
+                        });
+                    }
+                }
+            })
+            .detach();
+        });
+}
+
+fn build_hooks(
+    tokio: tokio::runtime::Handle,
+    target: CoreTarget,
+    prefs: Arc<PrefsStore>,
+    supervisor: CoreSupervisor,
+    registry: Arc<Mutex<WindowRegistry>>,
+) -> AppPlatformHooks {
+    let registry_for_plain = Arc::clone(&registry);
+    let tokio_plain = tokio.clone();
+    let target_plain = target.clone();
+    let prefs_plain = Arc::clone(&prefs);
+    let sup_plain = supervisor.clone();
+
+    let registry_for_full = Arc::clone(&registry);
+    let tokio_full = tokio;
+    let target_full = target;
+    let prefs_full = Arc::clone(&prefs);
+    let sup_full = supervisor.clone();
+
+    let sup_reconn = supervisor;
+
+    AppPlatformHooks {
+        on_reconnect: Arc::new(move || {
+            sup_reconn.request_reconnect();
+        }),
+        on_notify: Arc::new(|title, body| {
+            notifications::send_system_notification(&title, &body);
+        }),
+        on_open_plain: Arc::new(move |cx| {
+            let hooks = AppPlatformHooks {
+                on_reconnect: Arc::new({
+                    let s = sup_plain.clone();
+                    move || s.request_reconnect()
+                }),
+                on_notify: Arc::new(|t, b| notifications::send_system_notification(&t, &b)),
+                on_open_plain: Arc::new(|_| {}),
+                on_open_full: Arc::new(|_| {}),
+                on_quit: Arc::new(|cx| cx.quit()),
+            };
+            open_plain_window(
+                cx,
+                PlainWindowConfig {
+                    tokio: tokio_plain.clone(),
+                    target: target_plain.clone(),
+                    prefs: Arc::clone(&prefs_plain),
+                    hooks,
+                },
+                &registry_for_plain,
+            );
+        }),
+        on_open_full: Arc::new(move |cx| {
+            let hooks = AppPlatformHooks {
+                on_reconnect: Arc::new({
+                    let s = sup_full.clone();
+                    move || s.request_reconnect()
+                }),
+                on_notify: Arc::new(|t, b| notifications::send_system_notification(&t, &b)),
+                on_open_plain: Arc::new(|_| {}),
+                on_open_full: Arc::new(|_| {}),
+                on_quit: Arc::new(|cx| cx.quit()),
+            };
+            open_main_window(
+                cx,
+                MainWindowConfig {
+                    tokio: tokio_full.clone(),
+                    target: target_full.clone(),
+                    prefs: Arc::clone(&prefs_full),
+                    hooks,
+                },
+                &registry_for_full,
+            );
+        }),
+        on_quit: Arc::new(|cx| cx.quit()),
+    }
+}
+
+fn default_window_options(cx: &App, default_size: Size<gpui::Pixels>) -> WindowOptions {
+    let bounds = Bounds::centered(None, default_size, cx);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(820.0), px(560.0))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Herdr UI".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(14.0), px(13.0))),
+        }),
+        ..Default::default()
+    }
+}
+
+fn open_main_window(cx: &mut App, config: MainWindowConfig, registry: &Arc<Mutex<WindowRegistry>>) {
+    let opts = default_window_options(cx, size(px(1200.0), px(800.0)));
+    let task = cx.open_window(opts, |window, cx| {
+        cx.new(|cx| MainWindow::new(config, window, cx))
+    });
+    let registry = Arc::clone(registry);
+    cx.spawn(async move |cx| {
+        if let Ok(handle) = task.await {
+            let replay = {
+                let mut guard = registry.lock().unwrap();
+                guard.windows.push(ActiveWindow::Main(handle));
+                guard.latest_lifecycle.clone()
+            };
+            if let Some(ev) = replay {
+                let _ = handle.update(cx, |win, window, cx| {
+                    win.apply_core_event(ev, window, cx);
+                });
+            }
+        }
+    })
+    .detach();
+}
+
+fn open_plain_window(
+    cx: &mut App,
+    config: PlainWindowConfig,
+    registry: &Arc<Mutex<WindowRegistry>>,
+) {
+    let opts = default_window_options(cx, size(px(900.0), px(620.0)));
+    let task = cx.open_window(opts, |window, cx| {
+        cx.new(|cx| PlainWindow::new(config, window, cx))
+    });
+    let registry = Arc::clone(registry);
+    cx.spawn(async move |cx| {
+        if let Ok(handle) = task.await {
+            let replay = {
+                let mut guard = registry.lock().unwrap();
+                guard.windows.push(ActiveWindow::Plain(handle));
+                guard.latest_lifecycle.clone()
+            };
+            if let Some(ev) = replay {
+                let _ = handle.update(cx, |win, window, cx| {
+                    win.apply_core_event(ev, window, cx);
+                });
+            }
+        }
+    })
+    .detach();
+}
+
+fn map_supervisor_event(ev: SupervisorEvent) -> WindowCoreEvent {
+    match ev {
+        SupervisorEvent::Connecting => WindowCoreEvent::Connecting,
+        SupervisorEvent::Connected {
+            epoch,
+            client,
+            version,
+            snapshot_value,
+        } => WindowCoreEvent::Connected {
+            epoch,
+            client,
+            version,
+            snapshot_value,
+        },
+        SupervisorEvent::SubscriptionEvent(msg) => WindowCoreEvent::Subscription(msg),
+        SupervisorEvent::Disconnected { epoch, reason } => {
+            WindowCoreEvent::Disconnected { epoch, reason }
+        }
+    }
+}

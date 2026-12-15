@@ -1,0 +1,654 @@
+//! Shared GPUI actions, typed UI command sink, and read-only view-model props
+//! bridging `MainWindow` state to modular views (`chrome`, `sidebar`, `panes`,
+//! `panels`, `settings`, `plain`, `dialogs`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use gpui::{App, Entity, Window, actions};
+use herdr_core_client::TemplateInfo;
+use herdr_design::{Palette, Shape};
+use herdr_git_diff::{Changes, Commit, Diff, HighlightedDiff, Layout as DiffLayout, SearchResults};
+use herdr_prefs::{LayoutTemplate, Settings};
+use herdr_sidebar_info::Entry as SidebarInfoEntry;
+use herdr_terminal_view::TerminalView;
+use herdr_workspace::geometry::{PaneRect, SplitDirection, SplitRect};
+use herdr_workspace::machine::{CoreInfo, MachineInfo};
+use herdr_workspace::projection::{AgentFilter, AppProjection};
+use herdr_workspace::snapshot::TerminalSnapshot;
+use herdr_workspace::status::ProgramState;
+use herdr_workspace::tree::TreePath;
+
+actions!(
+    herdr_ui,
+    [
+        NewWorkspace,
+        NewSshWorkspace,
+        RenameWorkspace,
+        CloseWorkspace,
+        PreviousWorkspace,
+        NextWorkspace,
+        WorkspacePicker,
+        NewTab,
+        RenameTab,
+        CloseTab,
+        PreviousTab,
+        NextTab,
+        SplitVertical,
+        SplitHorizontal,
+        ToggleZoom,
+        ClosePane,
+        FocusPaneLeft,
+        FocusPaneRight,
+        FocusPaneUp,
+        FocusPaneDown,
+        CyclePanePrevious,
+        CyclePaneNext,
+        RenamePane,
+        ClearPane,
+        Find,
+        FindNext,
+        FindPrevious,
+        CopyMode,
+        EnterResizeMode,
+        CancelMode,
+        ToggleSidebar,
+        ToggleDetails,
+        ToggleChanges,
+        ToggleReminders,
+        ToggleZenMode,
+        ToggleShortcutPanel,
+        OpenCommandPalette,
+        OpenSettings,
+        SaveLayoutTemplate,
+        OpenAttention,
+        ReconnectCore,
+        RestartCore,
+        OpenPlainWindow,
+        Quit,
+    ]
+);
+
+/// Connection state between `herdr-ui` and the local or remote `hc` core daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionState {
+    Connecting,
+    Connected { core: CoreInfo, version: String },
+    Reconnecting { reason: String },
+    Offline { reason: String },
+}
+
+/// Visual tokens resolved for the active window & theme.
+#[derive(Debug, Clone)]
+pub struct UiTheme {
+    pub palette: Palette,
+    pub shape: Shape,
+    pub is_dark: bool,
+    pub window_active: bool,
+}
+
+impl Default for UiTheme {
+    fn default() -> Self {
+        Self {
+            palette: herdr_design::window_colors(true, false, false),
+            shape: herdr_design::shapes(10.0),
+            is_dark: true,
+            window_active: true,
+        }
+    }
+}
+
+/// Navigation sections in the Settings modal/sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    #[default]
+    Appearance,
+    Terminal,
+    Notifications,
+    CoreRuntime,
+    Templates,
+    Machines,
+    About,
+}
+
+impl SettingsSection {
+    pub const ALL: [Self; 7] = [
+        Self::Appearance,
+        Self::Terminal,
+        Self::Notifications,
+        Self::CoreRuntime,
+        Self::Templates,
+        Self::Machines,
+        Self::About,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Terminal => "Terminal",
+            Self::Notifications => "Notifications",
+            Self::CoreRuntime => "Core Runtime",
+            Self::Templates => "Templates",
+            Self::Machines => "Machines & Network",
+            Self::About => "About & Shortcuts",
+        }
+    }
+}
+
+/// Modal dialog payloads managed by [`dialogs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DialogKind {
+    NewWorkspace {
+        name: String,
+        cwd: String,
+        machine: Option<String>,
+        template: Option<String>,
+        command: String,
+    },
+    RenameWorkspace {
+        space_id: String,
+        current_name: String,
+    },
+    RenameTab {
+        tab_id: String,
+        current_name: String,
+    },
+    RenamePane {
+        pane_id: String,
+        current_title: String,
+    },
+    SaveLayoutTemplate {
+        suggested_name: String,
+    },
+    ConfirmClosePane {
+        pane_id: String,
+        agent: String,
+    },
+    ConfirmCloseWorkspace {
+        space_id: String,
+        name: String,
+        live_count: usize,
+    },
+    AddMachine,
+    CreateNetworkInvite,
+}
+
+/// Live dialog state held by the window controller.
+#[derive(Debug, Clone, Default)]
+pub struct DialogState {
+    pub kind: Option<DialogKind>,
+    pub input: String,
+    pub secondary_input: String,
+    pub third_input: String,
+    pub toggle: bool,
+    pub selected_option: Option<String>,
+    pub error: Option<String>,
+    pub busy: bool,
+}
+
+/// Actions emitted by stateless view components to the window controller.
+#[derive(Debug, Clone)]
+pub enum UiAction {
+    // Spaces / Workspaces
+    SelectSpace(String),
+    SelectTab(String),
+    CloseTab(String),
+    NewTabInSpace,
+    PreviousTab,
+    NextTab,
+    CreateWorkspaceOnMachine(Option<String>),
+    OpenNewWorkspaceDialog {
+        ssh: bool,
+    },
+    CreateWorkspace {
+        name: String,
+        cwd: String,
+        machine: Option<String>,
+        command: Option<String>,
+        template: Option<String>,
+    },
+    RenameWorkspace {
+        space_id: String,
+        name: String,
+    },
+    RenameTab {
+        tab_id: String,
+        name: String,
+    },
+    DeleteWorkspace(String),
+    MoveWorkspace {
+        space_id: String,
+        delta: isize,
+    },
+    PreviousSpace,
+    NextSpace,
+
+    // Panes & Splits
+    FocusPane(String),
+    ClosePane(String),
+    SplitPane {
+        pane_id: String,
+        direction: SplitDirection,
+    },
+    NewTerminalInSpace {
+        command: Option<String>,
+        template: Option<String>,
+    },
+    SetSplitRatio {
+        path: TreePath,
+        ratio: f64,
+    },
+    ToggleZoom(Option<String>),
+    RenamePane {
+        pane_id: String,
+        title: String,
+    },
+    ClearPane(String),
+    OpenFind(Option<String>),
+    EnterCopyMode(Option<String>),
+    RestartPane(String),
+    CyclePane(bool),
+
+    // Sidebar & Agents
+    SetSidebarWidth(f32),
+    ToggleSidebar,
+    SetSidebarFilter(String),
+    ToggleSidebarFilter,
+    ToggleAgentsGrouped,
+    CycleAgentFilter,
+    ToggleSidebarMenu,
+    ToggleTabMenu,
+    SetAgentFilter(AgentFilter),
+    SelectAgent(String),
+    ToggleMachineCollapsed(String),
+
+    // Chrome / Overlays / Panels
+    ToggleZen,
+    ToggleDetails,
+    ToggleChanges,
+    ToggleReminders,
+    ToggleShortcutPanel,
+    ToggleShortcutFilter,
+    ClearShortcutFilter,
+    OpenPalette,
+    ClosePalette,
+    SetPaletteQuery(String),
+    PaletteExecute(String),
+    OpenSettings(SettingsSection),
+    CloseSettings,
+
+    // Toasts & Attention
+    DismissToast,
+    OpenToastTarget,
+    OpenAttention,
+    ClearUnread(String),
+
+    // Context menu
+    OpenPaneContextMenu {
+        pane_id: String,
+        x: f32,
+        y: f32,
+    },
+    OpenSpaceContextMenu {
+        space_id: String,
+        x: f32,
+        y: f32,
+    },
+    CloseContextMenu,
+
+    // Changes panel
+    RefreshChanges,
+    SelectDiffCommit(Option<String>),
+    SelectDiffFile(String),
+    SetDiffLayout(DiffLayout),
+    SetDiffSearchQuery(String),
+    StepDiffSearch(bool),
+    CloseChanges,
+
+    // Details panel
+    RefreshDetails,
+    InterruptTerminal(String),
+    KillTerminal(String),
+    RemoveTerminal(String),
+    CopyText(String),
+
+    // Reminders panel
+    JumpToReminder(String),
+    DismissReminder(String),
+    DismissAllReminders,
+
+    // Settings & Core/Machines/Templates
+    SelectSettingsSection(SettingsSection),
+    UpdateSettings(Settings),
+    ResetSettingsDefaults,
+    RefreshCoreRuntime,
+    ReconnectCore,
+    RestartCore,
+    StopCore,
+    RefreshTemplates,
+    LaunchTemplate {
+        name: String,
+        new_space: bool,
+    },
+    SaveLayoutTemplate {
+        name: String,
+    },
+    ApplyLayoutTemplate(String),
+    DeleteLayoutTemplate(String),
+    RefreshMachines,
+    AddMachine {
+        name: String,
+        target: String,
+        via: bool,
+        session: Option<String>,
+    },
+    ConnectMachine(String),
+    RenameMachine {
+        old_name: String,
+        new_name: String,
+    },
+    RemoveMachine(String),
+    CreateNetworkInvite {
+        name: String,
+        ephemeral: bool,
+    },
+    CancelNetworkInvite(String),
+    LeaveNetwork,
+
+    // Modals
+    OpenDialog(DialogKind),
+    CloseDialog,
+    UpdateDialogInput {
+        primary: String,
+        secondary: String,
+        third: String,
+        toggle: bool,
+        selected_option: Option<String>,
+    },
+    SubmitDialog,
+
+    // Plain window
+    PlainRestartShell,
+    PlainOpenFullApp,
+    PlainClose,
+}
+
+/// Callback sink passed into view components so views stay decoupled from RPC & state storage.
+pub type UiCommandSink = Arc<dyn Fn(UiAction, &mut Window, &mut App) + Send + Sync>;
+
+/// Invokes a [`UiCommandSink`] with a typed [`UiAction`].
+pub fn emit(sink: &UiCommandSink, action: UiAction, window: &mut Window, cx: &mut App) {
+    sink(action, window, cx);
+}
+
+/// Active context menu target shown above windows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ContextMenuKind {
+    Pane {
+        pane_id: String,
+        is_zoomed: bool,
+        is_live: bool,
+        x: f32,
+        y: f32,
+    },
+    Space {
+        space_id: String,
+        name: String,
+        x: f32,
+        y: f32,
+    },
+}
+
+/// Live toast displayed on top of content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastItem {
+    pub title: String,
+    pub body: String,
+    pub kind_label: String,
+    pub attention: bool,
+    pub position: String,
+    pub space_id: String,
+    pub pane_id: String,
+}
+
+/// Props for the top titlebar & connection banner (`chrome.rs`).
+#[derive(Debug, Clone)]
+pub struct ChromeProps {
+    pub theme: UiTheme,
+    pub space_name: String,
+    pub machine_name: Option<String>,
+    pub live_count: usize,
+    pub attention_count: usize,
+    pub reminder_count: usize,
+    pub sidebar_open: bool,
+    pub details_open: bool,
+    pub changes_open: bool,
+    pub reminders_open: bool,
+    pub shortcuts_open: bool,
+    pub zen_mode: bool,
+    pub prefix_awaiting: bool,
+    pub resize_mode: bool,
+    pub connection: ConnectionState,
+}
+
+/// Props for the collapsible sidebar (`sidebar.rs`).
+#[derive(Debug, Clone)]
+pub struct SidebarProps {
+    pub theme: UiTheme,
+    pub width: f32,
+    pub open: bool,
+    pub projection: AppProjection,
+    pub agent_filter: AgentFilter,
+    pub agents_grouped: bool,
+    pub filter_open: bool,
+    pub filter_query: String,
+    pub sidebar_menu_open: bool,
+    pub collapsed_machines: BTreeSet<String>,
+    pub sidebar_info: BTreeMap<String, SidebarInfoEntry>,
+    pub machines: Vec<MachineInfo>,
+    pub selected_agent: Option<String>,
+    pub connection: ConnectionState,
+}
+
+/// Props for the top tab strip (`tabbar.rs`).
+#[derive(Debug, Clone)]
+pub struct TabBarProps {
+    pub theme: UiTheme,
+    pub projection: AppProjection,
+    pub sidebar_open: bool,
+    pub changes_open: bool,
+    pub details_open: bool,
+    pub reminders_open: bool,
+    pub prefix_awaiting: bool,
+    pub resize_mode: bool,
+    pub prefix_label: String,
+    pub single_pane: Option<PaneViewCard>,
+    pub is_zoomed: bool,
+    pub tab_menu_open: bool,
+    pub zen_mode: bool,
+    pub show_workspace_tabs: bool,
+}
+
+/// One pane rendered inside [`PaneGridProps`].
+#[derive(Debug, Clone)]
+pub struct PaneViewCard {
+    pub pane_id: String,
+    pub rect: PaneRect,
+    pub title: String,
+    pub agent_name: Option<String>,
+    pub program_state: Option<ProgramState>,
+    pub status_kind: Option<String>,
+    pub status_msg: String,
+    pub cwd: String,
+    pub is_live: bool,
+    pub is_focused: bool,
+    pub is_zoomed: bool,
+    pub unread: bool,
+    pub terminal: Option<Entity<TerminalView>>,
+}
+
+/// Props for the split-tree pane area (`panes.rs`).
+#[derive(Debug, Clone)]
+pub struct PaneGridProps {
+    pub theme: UiTheme,
+    pub space_id: Option<String>,
+    pub space_name: String,
+    pub panes: Vec<PaneViewCard>,
+    pub splits: Vec<SplitRect>,
+    pub is_zoomed: bool,
+    pub resize_mode: bool,
+    pub empty_message: Option<String>,
+}
+
+/// One searchable command entry in the command palette (`palette.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteItem {
+    pub id: String,
+    pub title: String,
+    pub category: String,
+    pub subtitle: String,
+    pub shortcut: String,
+    pub keywords: String,
+}
+
+/// Props for the fuzzy command palette modal (`palette.rs`).
+#[derive(Debug, Clone)]
+pub struct PaletteProps {
+    pub theme: UiTheme,
+    pub open: bool,
+    pub query: String,
+    pub items: Vec<PaletteItem>,
+    pub selected: usize,
+}
+
+/// Shortcut documentation entry rendered inside [`shortcut_panel`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutEntry {
+    pub label: String,
+    pub shortcut: String,
+    pub category: String,
+}
+
+/// Props for the 344px shortcut reference drawer (`shortcut_panel.rs`).
+#[derive(Debug, Clone)]
+pub struct ShortcutPanelProps {
+    pub theme: UiTheme,
+    pub open: bool,
+    pub prefix: String,
+    pub filter: String,
+    pub filtering: bool,
+    pub entries: Vec<ShortcutEntry>,
+}
+
+/// Props for the Git Changes & 100-commit history panel (`changes.rs`).
+#[derive(Debug, Clone)]
+pub struct ChangesProps {
+    pub theme: UiTheme,
+    pub open: bool,
+    pub repo_dir: Option<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub changes: Changes,
+    pub commits: Vec<Commit>,
+    pub selected_commit: Option<String>,
+    pub selected_file: Option<String>,
+    pub layout: DiffLayout,
+    pub diff: Option<Diff>,
+    pub highlighted: Option<HighlightedDiff>,
+    pub search_query: String,
+    pub search_results: Option<SearchResults>,
+}
+
+/// Props for the workspace/pane inspector panel (`details.rs`).
+#[derive(Debug, Clone)]
+pub struct DetailsProps {
+    pub theme: UiTheme,
+    pub open: bool,
+    pub snapshot: Arc<TerminalSnapshot>,
+    pub active_space_id: Option<String>,
+    pub focused_pane: Option<String>,
+    pub sidebar_entry: Option<SidebarInfoEntry>,
+    pub core_info: Option<CoreInfo>,
+}
+
+/// One queued or recent attention/done reminder (`reminders.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReminderItem {
+    pub id: String,
+    pub pane_id: String,
+    pub space_id: String,
+    pub title: String,
+    pub body: String,
+    pub program_state: Option<ProgramState>,
+    pub unread: bool,
+}
+
+/// Props for the Reminders drawer (`reminders.rs`).
+#[derive(Debug, Clone)]
+pub struct RemindersProps {
+    pub theme: UiTheme,
+    pub open: bool,
+    pub items: Vec<ReminderItem>,
+}
+
+/// Live `hc` server runtime diagnostics shown in Settings -> Core Runtime.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CoreRuntimeInfo {
+    pub connected: bool,
+    pub version: String,
+    pub session: String,
+    pub socket_path: String,
+    pub hc_binary: String,
+    pub uptime_secs: u64,
+    pub terminal_count: usize,
+    pub machine_count: usize,
+    pub last_error: Option<String>,
+}
+
+/// Pending network join invite metadata shown in Settings -> Machines & Network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkInviteRow {
+    pub id: String,
+    pub name: String,
+    pub token: Option<String>,
+    pub ephemeral: bool,
+    pub expires_at: Option<u64>,
+}
+
+/// Iroh mesh network status shown in Settings -> Machines & Network.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkStatusInfo {
+    pub enabled: bool,
+    pub node_id: String,
+    pub relay_url: String,
+    pub invites: Vec<NetworkInviteRow>,
+}
+
+/// Props for the Settings window/modal (`settings/`).
+#[derive(Debug, Clone)]
+pub struct SettingsProps {
+    pub theme: UiTheme,
+    pub open: bool,
+    pub section: SettingsSection,
+    pub settings: Settings,
+    pub available_schemes: Vec<String>,
+    pub core_runtime: CoreRuntimeInfo,
+    pub templates: Vec<TemplateInfo>,
+    pub layout_templates: Vec<LayoutTemplate>,
+    pub machines: Vec<MachineInfo>,
+    pub network: NetworkStatusInfo,
+    pub busy: bool,
+    pub status_message: Option<String>,
+}
+
+/// Props for single-terminal `--plain` mode (`plain.rs`).
+#[derive(Debug, Clone)]
+pub struct PlainProps {
+    pub theme: UiTheme,
+    pub title: String,
+    pub cwd: String,
+    pub is_live: bool,
+    pub connection: ConnectionState,
+    pub terminal: Option<Entity<TerminalView>>,
+}

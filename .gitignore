@@ -27,3 +27,4 @@ mygo-update.key
 /.build/
 __pycache__/
 *.pyc
+/target/

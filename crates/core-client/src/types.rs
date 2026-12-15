@@ -1,0 +1,574 @@
+//! Typed OpenRPC request/response and event models matching `reference/hc.openrpc.json`.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RpcErrorData {
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub hint: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+    #[serde(default)]
+    pub data: Option<RpcErrorData>,
+}
+
+impl RpcError {
+    pub fn kind(&self) -> Option<&str> {
+        self.data.as_ref().and_then(|d| d.kind.as_deref())
+    }
+}
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(kind) = self.kind() {
+            write!(f, "[{kind}] {}", self.message)
+        } else {
+            write!(f, "rpc error {}: {}", self.code, self.message)
+        }
+    }
+}
+
+impl std::error::Error for RpcError {}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CoreInfo {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HolderInfo {
+    pub pid: u32,
+    pub instance: String,
+    pub current: bool,
+    pub terminals: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HelloResult {
+    pub generation: u64,
+    pub version: String,
+    pub core: CoreInfo,
+    pub framed: bool,
+    #[serde(default)]
+    pub methods: Vec<String>,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub keeps_running_after_logout: Option<bool>,
+    #[serde(default)]
+    pub logout_linger_user: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StatusResult {
+    pub core: CoreInfo,
+    pub version: String,
+    pub pid: u32,
+    pub uptime_ms: u64,
+    #[serde(default)]
+    pub holder: Option<HolderInfo>,
+    #[serde(default)]
+    pub holders: Vec<HolderInfo>,
+    #[serde(default)]
+    pub installed_by: Option<String>,
+    #[serde(default)]
+    pub keeps_running_after_logout: Option<bool>,
+    #[serde(default)]
+    pub logout_linger_user: Option<String>,
+    pub live: usize,
+    pub finished: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProgramStatus {
+    pub state: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub progress: Option<u8>,
+    #[serde(default)]
+    pub app: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub msg: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Foreground {
+    pub pid: u32,
+    pub name: String,
+    #[serde(default)]
+    pub argv: Vec<String>,
+    pub cwd: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FirstMessage {
+    pub sent: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Display {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cell: Option<[u32; 2]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TerminalRecord {
+    pub address: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub keep: bool,
+    pub state: String,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub signal: Option<i32>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub created_ms: u64,
+    #[serde(default)]
+    pub finished_ms: Option<u64>,
+    #[serde(default)]
+    pub screen: String,
+    #[serde(default)]
+    pub cols: u16,
+    #[serde(default)]
+    pub rows: u16,
+    #[serde(default)]
+    pub identity: String,
+    #[serde(default)]
+    pub status: Option<ProgramStatus>,
+    #[serde(default)]
+    pub status_ms: Option<u64>,
+    #[serde(default)]
+    pub records: BTreeMap<String, ProgramStatus>,
+    #[serde(default)]
+    pub turn: u64,
+    #[serde(default)]
+    pub reported: bool,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub notify: bool,
+    #[serde(default)]
+    pub die_with_parent: bool,
+    #[serde(default)]
+    pub rm: bool,
+    #[serde(default)]
+    pub template: Option<String>,
+    #[serde(default)]
+    pub first_message: Option<FirstMessage>,
+    #[serde(default)]
+    pub submit: Option<String>,
+    #[serde(default)]
+    pub stop: Option<String>,
+    #[serde(default)]
+    pub paste_gap_ms: Option<u64>,
+    #[serde(default)]
+    pub foreground: Option<Foreground>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ListResult {
+    #[serde(default)]
+    pub terminals: Vec<TerminalRecord>,
+    #[serde(default)]
+    pub hidden_finished: usize,
+    #[serde(default)]
+    pub machines: Vec<MachineView>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RunParams {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argv: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
+    #[serde(default)]
+    pub keep: bool,
+    #[serde(default)]
+    pub rm: bool,
+    #[serde(default)]
+    pub outlive_parent: bool,
+    #[serde(default)]
+    pub no_parent: bool,
+    #[serde(default)]
+    pub no_notify: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<InitialSize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display: Option<Display>,
+    #[serde(default)]
+    pub wait: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InitialSize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AttachParams {
+    pub terminal: String,
+    pub cols: u16,
+    pub rows: u16,
+    #[serde(default)]
+    pub history: usize,
+    #[serde(default)]
+    pub observe: bool,
+    #[serde(default = "default_true")]
+    pub resize_notifications: bool,
+    #[serde(default = "default_true")]
+    pub size_control: bool,
+    #[serde(default)]
+    pub resumed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display: Option<Display>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AttachResult {
+    pub channel: u32,
+    pub terminal: TerminalRecord,
+    #[serde(default)]
+    pub resize_notifications: bool,
+    #[serde(default)]
+    pub automatic_input: bool,
+    #[serde(default)]
+    pub size_control: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SendResult {
+    pub turn: u64,
+    #[serde(default)]
+    pub started: Option<bool>,
+    #[serde(default)]
+    pub status: Option<ProgramStatus>,
+    #[serde(default)]
+    pub wait: Option<WaitResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WaitResult {
+    #[serde(default)]
+    pub terminal: Option<String>,
+    pub ended: bool,
+    pub reason: String,
+    #[serde(default)]
+    pub turn: Option<u64>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub signal: Option<i32>,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub status: Option<ProgramStatus>,
+    #[serde(default)]
+    pub children: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReadResult {
+    pub text: String,
+    pub complete: bool,
+    pub how: String,
+    #[serde(default)]
+    pub why: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SubscribeResult {
+    #[serde(default)]
+    pub channel: Option<u32>,
+    pub seq: u64,
+    #[serde(default)]
+    pub terminals: Vec<TerminalRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DocGetResult {
+    pub value: Value,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DocSetResult {
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TemplateInfo {
+    pub name: String,
+    pub description: String,
+    pub command: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TemplatesResult {
+    #[serde(default)]
+    pub templates: Vec<TemplateInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Machine {
+    pub name: String,
+    pub target: String,
+    pub id: String,
+    pub host: String,
+    pub version: String,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub via: bool,
+    #[serde(default)]
+    pub temporary: bool,
+    #[serde(default)]
+    pub keeps_running_after_logout: Option<bool>,
+    #[serde(default)]
+    pub logout_linger_user: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MachineView {
+    pub name: String,
+    pub target: String,
+    pub id: String,
+    pub host: String,
+    pub version: String,
+    pub state: String,
+    #[serde(default)]
+    pub why: Option<String>,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub via: bool,
+    #[serde(default)]
+    pub temporary: bool,
+    #[serde(default)]
+    pub network: bool,
+    #[serde(default)]
+    pub admin: Option<bool>,
+    #[serde(default)]
+    pub inbound: Option<String>,
+    #[serde(default)]
+    pub outbound: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub shadows_network: Option<String>,
+    #[serde(default)]
+    pub since_ms: Option<u64>,
+    #[serde(default)]
+    pub keeps_running_after_logout: Option<bool>,
+    #[serde(default)]
+    pub logout_linger_user: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MachineListResult {
+    #[serde(default)]
+    pub machines: Vec<MachineView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NetworkStatusResult {
+    pub joined: bool,
+    #[serde(default)]
+    pub admin: Option<bool>,
+    #[serde(default)]
+    pub network_id: Option<String>,
+    #[serde(default)]
+    pub own_key: Option<String>,
+    #[serde(default)]
+    pub own_name: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub relay_state: Option<String>,
+    #[serde(default)]
+    pub sync_state: Option<String>,
+    #[serde(default)]
+    pub sync_error: Option<String>,
+    #[serde(default)]
+    pub members: Vec<Value>,
+    #[serde(default)]
+    pub relays: Vec<Value>,
+    #[serde(default)]
+    pub blocked: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkInviteResult {
+    pub id: String,
+    pub token: String,
+    pub admin: bool,
+    pub expires_at: u64,
+    #[serde(default)]
+    pub os_warning: Option<String>,
+    #[serde(default)]
+    pub qr_svg: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkInviteListResult {
+    #[serde(default)]
+    pub invites: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExecResult {
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub signal: Option<i32>,
+    #[serde(default)]
+    pub stdout: String,
+    #[serde(default)]
+    pub stderr: String,
+    #[serde(default)]
+    pub timed_out: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CoreEvent {
+    #[serde(default)]
+    pub seq: Option<u64>,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub terminal: Option<String>,
+    #[serde(default)]
+    pub data: Value,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubscriptionMessage {
+    Event(CoreEvent),
+    Heartbeat,
+    Missed {
+        seq: u64,
+        terminals: Vec<TerminalRecord>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_live_hc_0_1_23_machine_and_list_wire_shapes() {
+        let json = serde_json::json!({
+            "hidden_finished": 8,
+            "machines": [
+                {
+                    "host": "lima-claude-cage-workspace-2c85e",
+                    "id": "7b5beedf2a16f0e7fb5e0251794cebb2",
+                    "keeps_running_after_logout": true,
+                    "logout_linger_user": "cage",
+                    "name": "cage",
+                    "session": null,
+                    "state": "connected",
+                    "target": "ssh -a -T lima",
+                    "temporary": false,
+                    "version": "0.1.22",
+                    "via": true,
+                    "network": false,
+                    "inbound": null,
+                    "outbound": "all"
+                }
+            ],
+            "terminals": []
+        });
+        let list: ListResult = serde_json::from_value(json).unwrap();
+        assert_eq!(list.hidden_finished, 8);
+        assert_eq!(list.machines.len(), 1);
+        assert!(list.machines[0].via);
+        assert!(!list.machines[0].network);
+        assert_eq!(list.machines[0].outbound.as_deref(), Some("all"));
+    }
+
+    #[test]
+    fn decodes_hc_0_1_23_attach_result_without_size_control() {
+        let json = serde_json::json!({
+            "automatic_input": true,
+            "channel": 1,
+            "resize_notifications": false,
+            "terminal": {
+                "address": "t1",
+                "argv": ["/bin/sleep", "2"],
+                "cols": 80,
+                "rows": 24,
+                "state": "live"
+            }
+        });
+        let res: AttachResult = serde_json::from_value(json).unwrap();
+        assert_eq!(res.channel, 1);
+        assert!(res.automatic_input);
+        assert!(!res.resize_notifications);
+        assert!(!res.size_control);
+    }
+}
