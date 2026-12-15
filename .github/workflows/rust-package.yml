@@ -1,0 +1,198 @@
+name: Rust Package
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["rust-v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-package-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      TMPDIR: /tmp
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Read app version
+        id: version
+        run: |
+          version="$(grep '^version' crates/app/Cargo.toml | head -n1 | cut -d'"' -f2)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Check formatting and lints
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Install herdr-core (hc) sidecar
+        run: curl -fsSL https://releases.herdr.dev/core/install.sh | sh
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin herdr-ui
+
+      - name: Bundle macOS .app and DMG
+        run: |
+          hc_bin="${HOME}/.local/bin/hc"
+          if [ ! -x "$hc_bin" ]; then
+            hc_bin="$(command -v hc)"
+          fi
+          ./packaging/bundle-macos.sh \
+            --skip-build \
+            --version "${{ steps.version.outputs.version }}" \
+            --hc-bin "$hc_bin" \
+            --dmg \
+            --out-dir dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: herdr-ui-macos-arm64
+          if-no-files-found: error
+          path: |
+            dist/*.dmg
+            dist/*.app.tar.gz
+            dist/*SHA256SUMS
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install GPUI Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libssl-dev \
+            libasound2-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libvulkan-dev \
+            libsqlite3-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Read app version
+        id: version
+        run: |
+          version="$(grep '^version' crates/app/Cargo.toml | head -n1 | cut -d'"' -f2)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Install herdr-core (hc) sidecar
+        run: curl -fsSL https://releases.herdr.dev/core/install.sh | sh
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin herdr-ui
+
+      - name: Package Linux archive
+        run: |
+          hc_bin="${HOME}/.local/bin/hc"
+          if [ ! -x "$hc_bin" ]; then
+            hc_bin="$(command -v hc)"
+          fi
+          version="${{ steps.version.outputs.version }}"
+          stage="dist/stage"
+          mkdir -p "$stage"
+          cp target/release/herdr-ui "$stage/herdr-ui"
+          cp "$hc_bin" "$stage/hc"
+          chmod +x "$stage/herdr-ui" "$stage/hc"
+          archive="herdr-ui-${version}-linux-x86_64.tar.gz"
+          tar -czf "dist/$archive" -C "$stage" herdr-ui hc
+          (
+            cd dist
+            sha256sum "$archive" > "herdr-ui-${version}-linux-x86_64-SHA256SUMS"
+          )
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: herdr-ui-linux-x86_64
+          if-no-files-found: error
+          path: |
+            dist/*.tar.gz
+            dist/*SHA256SUMS
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Read app version
+        id: version
+        run: |
+          $line = Get-Content crates/app/Cargo.toml | Where-Object { $_ -match '^version\s*=' } | Select-Object -First 1
+          $version = ($line -split '"')[1]
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Install herdr-core (hc) sidecar
+        run: |
+          irm https://releases.herdr.dev/core/install.ps1 | iex
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin herdr-ui
+
+      - name: Package Windows archive
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $hcBin = Join-Path $env:USERPROFILE '.local\bin\hc.exe'
+          if (-not (Test-Path $hcBin)) {
+            $cmd = Get-Command hc.exe -ErrorAction SilentlyContinue
+            if (-not $cmd) { $cmd = Get-Command hc -ErrorAction SilentlyContinue }
+            if (-not $cmd) { throw 'Could not locate hc.exe after install' }
+            $hcBin = $cmd.Source
+          }
+          $stage = New-Item -ItemType Directory -Force 'dist\stage'
+          Copy-Item 'target\release\herdr-ui.exe' (Join-Path $stage.FullName 'herdr-ui.exe')
+          Copy-Item $hcBin (Join-Path $stage.FullName 'hc.exe')
+          $zipName = "herdr-ui-$version-windows-x86_64.zip"
+          $zipPath = Join-Path 'dist' $zipName
+          Compress-Archive -Path "$($stage.FullName)\*" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content (Join-Path 'dist' "herdr-ui-$version-windows-x86_64-SHA256SUMS")
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: herdr-ui-windows-x86_64
+          if-no-files-found: error
+          path: |
+            dist/*.zip
+            dist/*SHA256SUMS

@@ -10,6 +10,7 @@ BUNDLE_ID="${BUNDLE_ID:-dev.hergo.ui}"
 VERSION="${VERSION:-0.1.0}"
 PROFILE="release"
 SKIP_BUILD=0
+BUILD_DMG=0
 HC_BIN_ARG="${HC_BIN:-}"
 
 usage() {
@@ -19,6 +20,8 @@ Usage: packaging/bundle-macos.sh [options]
 Options:
   --debug            Bundle target/debug/herdr-ui instead of release
   --skip-build       Do not run cargo build before bundling
+  --dmg              Create compressed DMG, .app.tar.gz, and SHA256SUMS
+  --version <ver>    Bundle version string (default: 0.1.0)
   --hc-bin <path>    Path to prebuilt `hc` / `herdr-core` binary
   --out-dir <dir>    Output directory (default: ./dist)
   -h, --help         Show this help text
@@ -34,6 +37,14 @@ while [[ $# -gt 0 ]]; do
     --skip-build)
       SKIP_BUILD=1
       shift
+      ;;
+    --dmg)
+      BUILD_DMG=1
+      shift
+      ;;
+    --version)
+      VERSION="${2:?missing value for --version}"
+      shift 2
       ;;
     --hc-bin)
       HC_BIN_ARG="${2:?missing value for --hc-bin}"
@@ -75,15 +86,15 @@ resolve_hc() {
       return 0
     fi
   done
-  echo "Could not locate sidecar `hc` binary. Pass --hc-bin <path> or set HC_BIN." >&2
+  echo "Could not locate sidecar \`hc\` binary. Pass --hc-bin <path> or set HC_BIN." >&2
   return 1
 }
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   if [[ "$PROFILE" == "release" ]]; then
-    CARGO_NET_OFFLINE=true cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" --bin herdr-ui
+    cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" --bin herdr-ui
   else
-    CARGO_NET_OFFLINE=true cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --bin herdr-ui
+    cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --bin herdr-ui
   fi
 fi
 
@@ -161,4 +172,34 @@ cat >"$CONTENTS_DIR/Info.plist" <<EOF
 </plist>
 EOF
 
+if command -v codesign >/dev/null 2>&1; then
+  codesign --force --deep --sign - "$APP_DIR"
+fi
+
 echo "Assembled $APP_DIR (sidecar hc from $HC_PATH)"
+
+if [[ "$BUILD_DMG" -eq 1 ]]; then
+  ARCH="$(uname -m)"
+  DMG_NAME="Herdr-UI-${VERSION}-macos-${ARCH}.dmg"
+  TAR_NAME="Herdr-UI-${VERSION}-macos-${ARCH}.app.tar.gz"
+  SUMS_NAME="Herdr-UI-${VERSION}-macos-${ARCH}-SHA256SUMS"
+  DMG_PATH="$OUT_DIR/$DMG_NAME"
+  TAR_PATH="$OUT_DIR/$TAR_NAME"
+
+  rm -f "$DMG_PATH" "$TAR_PATH" "$OUT_DIR/$SUMS_NAME"
+
+  DMG_STAGE="$(mktemp -d)"
+  trap 'rm -rf "$DMG_STAGE"' EXIT
+  cp -R "$APP_DIR" "$DMG_STAGE/$APP_NAME"
+  ln -s /Applications "$DMG_STAGE/Applications"
+
+  hdiutil create -volname "Herdr UI" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
+  tar -czf "$TAR_PATH" -C "$OUT_DIR" "$APP_NAME"
+
+  (
+    cd "$OUT_DIR"
+    shasum -a 256 "$DMG_NAME" "$TAR_NAME" >"$SUMS_NAME"
+  )
+
+  echo "Packaged $DMG_PATH, $TAR_PATH, and $OUT_DIR/$SUMS_NAME"
+fi
