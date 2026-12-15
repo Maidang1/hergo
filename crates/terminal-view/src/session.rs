@@ -74,6 +74,9 @@ impl TerminalSession {
             closed: false,
         }
     }
+    pub fn terminal(&self) -> Option<&str> {
+        self.stream.as_ref().map(AttachStream::terminal)
+    }
     /// Processes bounded batches on the UI thread. CREDIT is returned even for
     /// batches below the protocol threshold, so an idle stream never holds it.
     pub fn poll(&mut self) -> bool {

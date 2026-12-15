@@ -48,15 +48,15 @@ use crate::state::{
     CancelMode, ChangesProps, ClearPane, ClosePane, CloseTab, CloseWorkspace, ConnectionState,
     ContextMenuKind, CopyMode, CoreRuntimeInfo, CyclePaneNext, CyclePanePrevious, DetailsProps,
     DialogKind, DialogState, EnterResizeMode, Find, FindNext, FindPrevious, FocusPaneDown,
-    FocusPaneLeft, FocusPaneRight, FocusPaneUp, NetworkInviteRow, NetworkStatusInfo,
-    NewSshWorkspace, NewTab, NewWorkspace, NextTab, NextWorkspace, OpenAttention,
-    OpenCommandPalette, OpenPlainWindow, OpenSettings, PaletteItem, PaletteProps, PaneGridProps,
-    PaneViewCard, PlainProps, PreviousTab, PreviousWorkspace, Quit, ReconnectCore, ReminderItem,
-    RemindersProps, RenamePane, RenameTab, RenameWorkspace, RestartCore, SaveLayoutTemplate,
-    SettingsProps, SettingsSection, ShortcutEntry, ShortcutPanelProps, SidebarProps,
-    SplitHorizontal, SplitVertical, TabBarProps, ToastItem, ToggleChanges, ToggleDetails,
-    ToggleReminders, ToggleShortcutPanel, ToggleSidebar, ToggleZenMode, ToggleZoom, UiAction,
-    UiCommandSink, UiTheme, WorkspacePicker,
+    FocusPaneLeft, FocusPaneRight, FocusPaneUp, NetworkInviteRow, NetworkMemberRow,
+    NetworkStatusInfo, NewSshWorkspace, NewTab, NewWorkspace, NextTab, NextWorkspace,
+    OpenAttention, OpenCommandPalette, OpenPlainWindow, OpenSettings, PaletteItem, PaletteProps,
+    PaneGridProps, PaneViewCard, PlainProps, PreviousTab, PreviousWorkspace, Quit, ReconnectCore,
+    ReminderItem, RemindersProps, RenamePane, RenameTab, RenameWorkspace, RestartCore,
+    SaveLayoutTemplate, SettingsProps, SettingsSection, ShortcutEntry, ShortcutPanelProps,
+    SidebarProps, SplitHorizontal, SplitVertical, TabBarProps, ToastItem, ToggleChanges,
+    ToggleDetails, ToggleReminders, ToggleShortcutPanel, ToggleSidebar, ToggleZenMode, ToggleZoom,
+    UiAction, UiCommandSink, UiTheme, WorkspacePicker,
 };
 
 /// Connection & subscription events pushed into GPUI windows from the Tokio supervisor.
@@ -871,8 +871,54 @@ impl MainWindow {
                 }
                 if let Some(net) = net_status {
                     win.network.enabled = net.joined;
+                    win.network.admin = net.admin.unwrap_or(false);
                     win.network.node_id = net.own_key.unwrap_or_default();
-                    win.network.relay_url = net.relay_state.unwrap_or_default();
+                    win.network.relay_state = net.relay_state.clone().unwrap_or_default();
+                    win.network.relay_url = net
+                        .relays
+                        .iter()
+                        .find_map(|relay| {
+                            relay.as_str().map(str::to_owned).or_else(|| {
+                                relay.get("url").and_then(Value::as_str).map(str::to_owned)
+                            })
+                        })
+                        .or(net.relay_state)
+                        .unwrap_or_default();
+                    win.network.members = net
+                        .members
+                        .into_iter()
+                        .map(|m| NetworkMemberRow {
+                            key: m.key,
+                            name: m.name,
+                            admin: m.admin,
+                            is_self: m.is_self,
+                            blocked: m.blocked,
+                            inbound: m.inbound,
+                            outbound: m.outbound,
+                            expires_at: m.expires_at,
+                        })
+                        .collect();
+                    for blocked in net.blocked {
+                        if let Some(member) = win
+                            .network
+                            .members
+                            .iter_mut()
+                            .find(|m| m.key == blocked.key)
+                        {
+                            member.blocked = true;
+                        } else {
+                            win.network.members.push(NetworkMemberRow {
+                                key: blocked.key,
+                                name: blocked.name.unwrap_or_else(|| "Blocked device".into()),
+                                admin: false,
+                                is_self: false,
+                                blocked: true,
+                                inbound: String::new(),
+                                outbound: String::new(),
+                                expires_at: None,
+                            });
+                        }
+                    }
                 }
                 if let Some(inv) = net_invites {
                     win.network.invites = inv
@@ -944,9 +990,10 @@ impl MainWindow {
 
             cx.spawn(async move |_, cx| {
                 let attach_address = address.clone();
+                let attach_client = Arc::clone(&client);
                 let attach_res = rt
                     .spawn(async move {
-                        client
+                        attach_client
                             .terminal_attach(&AttachParams {
                                 terminal: attach_address,
                                 cols: 80,
@@ -985,6 +1032,7 @@ impl MainWindow {
                     let view = cx.new(|cx| {
                         let mut tv = TerminalView::new(stream, settings, colors, window, cx);
                         tv.set_prefix(None);
+                        tv.set_core_client(Arc::clone(&client));
                         if !cwd.is_empty() {
                             tv.set_directory(cwd, std::env::var_os("HOME").map(Into::into));
                         }
@@ -1487,6 +1535,7 @@ impl MainWindow {
                     toggle: ssh,
                     selected_option: machine,
                     error: None,
+                    info: None,
                     busy: false,
                 };
             }
@@ -2361,6 +2410,239 @@ impl MainWindow {
                     .detach();
                 }
             }
+            UiAction::StartHostedLogin { name } => {
+                let Some(client) = self.client.clone() else {
+                    self.dialog.busy = false;
+                    self.dialog.error = Some("Not connected to Herdr.".into());
+                    return;
+                };
+                let rt = self.tokio.clone();
+                cx.spawn(async move |this, cx| {
+                    let start_client = Arc::clone(&client);
+                    let started = rt
+                        .spawn(async move {
+                            start_client
+                                .network_login_start(
+                                    None,
+                                    (!name.is_empty()).then_some(name.as_str()),
+                                )
+                                .await
+                        })
+                        .await;
+                    let started = match started {
+                        Ok(Ok(started)) => started,
+                        Ok(Err(err)) => {
+                            let _ = this.update(cx, |win, cx| {
+                                win.dialog.busy = false;
+                                win.dialog.error = Some(format!("Hosted login failed: {err}"));
+                                cx.notify();
+                            });
+                            return;
+                        }
+                        Err(_) => return,
+                    };
+                    let url = started.url.clone();
+                    let info = format!(
+                        "Open {}\nand enter code {}\nWaiting for approval…",
+                        started.url, started.user_code
+                    );
+                    let _ = this.update(cx, |win, cx| {
+                        if matches!(win.dialog.kind, Some(DialogKind::HostedLogin)) {
+                            win.dialog.info = Some(info);
+                            cx.open_url(&url);
+                            cx.notify();
+                        }
+                    });
+                    let waited = rt
+                        .spawn(async move { client.network_login_wait().await })
+                        .await;
+                    match waited {
+                        Ok(Ok(joined)) => {
+                            let _ = this.update(cx, |win, cx| {
+                                if matches!(win.dialog.kind, Some(DialogKind::HostedLogin)) {
+                                    win.dialog = DialogState::default();
+                                }
+                                win.settings_status =
+                                    Some(format!("Joined {} ({})", joined.name, joined.network_id));
+                                if let Some(c) = win.client.clone() {
+                                    win.refresh_runtime_metadata(c, cx);
+                                }
+                                cx.notify();
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            let _ = this.update(cx, |win, cx| {
+                                if matches!(win.dialog.kind, Some(DialogKind::HostedLogin)) {
+                                    win.dialog.busy = false;
+                                    win.dialog.info = None;
+                                    win.dialog.error = Some(format!("Hosted login failed: {err}"));
+                                    cx.notify();
+                                }
+                            });
+                        }
+                        Err(_) => {}
+                    }
+                })
+                .detach();
+            }
+            UiAction::SetNetworkRelay { url } => {
+                let Some(client) = self.client.clone() else {
+                    self.dialog.busy = false;
+                    self.dialog.error = Some("Not connected to Herdr.".into());
+                    return;
+                };
+                let rt = self.tokio.clone();
+                cx.spawn(async move |this, cx| {
+                    let resolved = rt
+                        .spawn(async move {
+                            let relay = herdr_core_client::RelayEndpointView {
+                                url: url.clone(),
+                                qad_port: None,
+                                ca_sha256: None,
+                            };
+                            client.network_relays(None, &[relay]).await
+                        })
+                        .await;
+                    let _ = this.update(cx, |win, cx| {
+                        match resolved {
+                            Ok(Ok(result)) => {
+                                if matches!(
+                                    win.dialog.kind,
+                                    Some(DialogKind::SetNetworkRelay { .. })
+                                ) {
+                                    win.dialog = DialogState::default();
+                                }
+                                win.settings_status = Some(format!(
+                                    "Relay updated (revision {}, {} endpoints)",
+                                    result.rev,
+                                    result.relays.len()
+                                ));
+                                if let Some(c) = win.client.clone() {
+                                    win.refresh_runtime_metadata(c, cx);
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                win.dialog.busy = false;
+                                win.dialog.error = Some(format!("Relay update failed: {err}"));
+                            }
+                            Err(_) => {
+                                win.dialog.busy = false;
+                                win.dialog.error = Some("Relay update failed.".into());
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            UiAction::SetMachineAccess {
+                machine,
+                admin,
+                inbound,
+                outbound,
+                extend,
+                no_expiry,
+            } => {
+                let Some(client) = self.client.clone() else {
+                    self.dialog.busy = false;
+                    self.dialog.error = Some("Not connected to Herdr.".into());
+                    return;
+                };
+                let rt = self.tokio.clone();
+                let options = herdr_core_client::MachineAccessOptions {
+                    admin,
+                    extend,
+                    inbound,
+                    outbound,
+                    no_expiry,
+                };
+                cx.spawn(async move |this, cx| {
+                    let result = rt
+                        .spawn(async move { client.machine_access(&machine, options).await })
+                        .await;
+                    let _ = this.update(cx, |win, cx| {
+                        match result {
+                            Ok(Ok(access)) => {
+                                if matches!(win.dialog.kind, Some(DialogKind::DeviceAccess { .. }))
+                                {
+                                    win.dialog = DialogState::default();
+                                }
+                                win.settings_status = Some(format!(
+                                    "Updated access for {} (inbound {}, outbound {})",
+                                    access.name, access.inbound, access.outbound
+                                ));
+                                if let Some(c) = win.client.clone() {
+                                    win.refresh_runtime_metadata(c, cx);
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                win.dialog.busy = false;
+                                win.dialog.error = Some(format!("Access update failed: {err}"));
+                            }
+                            Err(_) => {
+                                win.dialog.busy = false;
+                                win.dialog.error = Some("Access update failed.".into());
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            UiAction::BlockMachine { machine, off } => {
+                if let Some(client) = self.client.clone() {
+                    let rt = self.tokio.clone();
+                    cx.spawn(async move |this, cx| {
+                        let result = rt
+                            .spawn(async move { client.machine_block(&machine, off).await })
+                            .await;
+                        let _ = this.update(cx, |win, cx| {
+                            match result {
+                                Ok(Ok(result)) => {
+                                    win.settings_status = Some(format!(
+                                        "{} device {}",
+                                        if result.blocked {
+                                            "Blocked"
+                                        } else {
+                                            "Unblocked"
+                                        },
+                                        result.key.chars().take(12).collect::<String>()
+                                    ));
+                                    if let Some(c) = win.client.clone() {
+                                        win.refresh_runtime_metadata(c, cx);
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    win.settings_status =
+                                        Some(format!("Device update failed: {err}"));
+                                }
+                                Err(_) => {
+                                    win.settings_status = Some("Device update failed.".into());
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            UiAction::SetTerminalKeep { address, keep } => {
+                if let Some(client) = self.client.clone() {
+                    let rt = self.tokio.clone();
+                    cx.spawn(async move |this, cx| {
+                        let result = rt
+                            .spawn(async move { client.terminal_keep(&address, keep).await })
+                            .await;
+                        let _ = this.update(cx, |win, cx| {
+                            if let Ok(Ok(rec)) = result {
+                                win.upsert_terminal_record(&rec);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
             UiAction::OpenDialog(kind) => {
                 let (input, secondary_input) = match &kind {
                     DialogKind::RenameWorkspace { current_name, .. }
@@ -2374,21 +2656,34 @@ impl MainWindow {
                         (suggested_name.clone(), String::new())
                     }
                     DialogKind::NewWorkspace { name, cwd, .. } => (name.clone(), cwd.clone()),
+                    DialogKind::SetNetworkRelay { current } => (current.clone(), String::new()),
+                    DialogKind::DeviceAccess {
+                        inbound, outbound, ..
+                    } => (inbound.clone(), outbound.clone()),
                     _ => (String::new(), String::new()),
                 };
+                let toggle = matches!(&kind, DialogKind::DeviceAccess { admin: true, .. });
                 self.dialog = DialogState {
                     kind: Some(kind),
                     input,
                     secondary_input,
                     third_input: String::new(),
-                    toggle: false,
+                    toggle,
                     selected_option: None,
                     error: None,
+                    info: None,
                     busy: false,
                 };
             }
             UiAction::CloseDialog => {
+                let pending_login = matches!(self.dialog.kind, Some(DialogKind::HostedLogin));
                 self.dialog = DialogState::default();
+                if pending_login && let Some(client) = self.client.clone() {
+                    let rt = self.tokio.clone();
+                    drop(rt.spawn(async move {
+                        let _ = client.network_login_cancel().await;
+                    }));
+                }
                 self.focus_active_terminal(window, cx);
             }
             UiAction::UpdateDialogInput {
@@ -2496,6 +2791,38 @@ impl MainWindow {
                 self.dialog = DialogState::default();
                 self.handle_ui_action(
                     UiAction::CreateNetworkInvite { name, ephemeral },
+                    window,
+                    cx,
+                );
+            }
+            DialogKind::HostedLogin => {
+                let name = self.dialog.input.trim().to_owned();
+                self.dialog.busy = true;
+                self.dialog.error = None;
+                self.handle_ui_action(UiAction::StartHostedLogin { name }, window, cx);
+            }
+            DialogKind::SetNetworkRelay { .. } => {
+                let url = self.dialog.input.trim().to_owned();
+                self.dialog.busy = true;
+                self.dialog.error = None;
+                self.handle_ui_action(UiAction::SetNetworkRelay { url }, window, cx);
+            }
+            DialogKind::DeviceAccess { machine, .. } => {
+                let inbound = self.dialog.input.trim().to_owned();
+                let outbound = self.dialog.secondary_input.trim().to_owned();
+                let extend = self.dialog.third_input.trim().to_owned();
+                let admin = self.dialog.toggle;
+                self.dialog.busy = true;
+                self.dialog.error = None;
+                self.handle_ui_action(
+                    UiAction::SetMachineAccess {
+                        machine,
+                        admin: Some(admin),
+                        inbound: (!inbound.is_empty()).then_some(inbound),
+                        outbound: (!outbound.is_empty()).then_some(outbound),
+                        extend: (!extend.is_empty()).then_some(extend),
+                        no_expiry: false,
+                    },
                     window,
                     cx,
                 );
@@ -4117,6 +4444,7 @@ impl PlainWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let view_client = Arc::clone(&client);
         let rt = self.tokio.clone();
         let cwd = (!self.cwd.is_empty()).then(|| self.cwd.clone());
         let settings = self.settings.clone();
@@ -4155,6 +4483,7 @@ impl PlainWindow {
                 let _ = this.update_in(cx, |win, window, cx| {
                     let tv = cx.new(|cx| {
                         let mut view = TerminalView::new(stream, settings, colors, window, cx);
+                        view.set_core_client(Arc::clone(&view_client));
                         if !cwd.is_empty() {
                             view.set_directory(
                                 cwd.clone(),

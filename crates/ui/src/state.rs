@@ -172,6 +172,17 @@ pub enum DialogKind {
     },
     AddMachine,
     CreateNetworkInvite,
+    HostedLogin,
+    SetNetworkRelay {
+        current: String,
+    },
+    DeviceAccess {
+        machine: String,
+        name: String,
+        inbound: String,
+        outbound: String,
+        admin: bool,
+    },
 }
 
 /// Live dialog state held by the window controller.
@@ -184,6 +195,7 @@ pub struct DialogState {
     pub toggle: bool,
     pub selected_option: Option<String>,
     pub error: Option<String>,
+    pub info: Option<String>,
     pub busy: bool,
 }
 
@@ -355,6 +367,28 @@ pub enum UiAction {
     },
     CancelNetworkInvite(String),
     LeaveNetwork,
+    StartHostedLogin {
+        name: String,
+    },
+    SetNetworkRelay {
+        url: String,
+    },
+    SetMachineAccess {
+        machine: String,
+        admin: Option<bool>,
+        inbound: Option<String>,
+        outbound: Option<String>,
+        extend: Option<String>,
+        no_expiry: bool,
+    },
+    BlockMachine {
+        machine: String,
+        off: bool,
+    },
+    SetTerminalKeep {
+        address: String,
+        keep: bool,
+    },
 
     // Modals
     OpenDialog(DialogKind),
@@ -616,13 +650,29 @@ pub struct NetworkInviteRow {
     pub expires_at: Option<u64>,
 }
 
+/// One device in the Iroh network shown in Settings -> Machines & Network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkMemberRow {
+    pub key: String,
+    pub name: String,
+    pub admin: bool,
+    pub is_self: bool,
+    pub blocked: bool,
+    pub inbound: String,
+    pub outbound: String,
+    pub expires_at: Option<u64>,
+}
+
 /// Iroh mesh network status shown in Settings -> Machines & Network.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NetworkStatusInfo {
     pub enabled: bool,
+    pub admin: bool,
     pub node_id: String,
     pub relay_url: String,
+    pub relay_state: String,
     pub invites: Vec<NetworkInviteRow>,
+    pub members: Vec<NetworkMemberRow>,
 }
 
 /// Props for the Settings window/modal (`settings/`).

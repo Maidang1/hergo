@@ -47,6 +47,7 @@ dirs = "6"
 clap = { version = "4", features = ["derive"] }
 syntect = "5"
 unicode-width = "0.2"
+base64 = "0.22"
 
 [workspace.lints.clippy]
 dbg_macro = "warn"

@@ -370,4 +370,70 @@ mod tests {
         let _ = client.server_stop().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn terminal_put_sends_base64_and_decodes_result() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let (read_half, mut write_half) = tokio::io::split(server_io);
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let hello_req: Value = serde_json::from_str(&line).unwrap();
+            let hello_resp = json!({
+                "jsonrpc": "2.0",
+                "id": hello_req["id"],
+                "result": {
+                    "generation": 1,
+                    "version": "0.1.23",
+                    "core": { "id": "c1", "name": "test-core" },
+                    "framed": true,
+                    "methods": ["terminal.put"],
+                    "features": []
+                }
+            });
+            tokio::io::AsyncWriteExt::write_all(
+                &mut write_half,
+                format!("{hello_resp}\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+            let frame = wire::read_frame(&mut reader).await.unwrap().unwrap();
+            let req: Value = serde_json::from_slice(&frame.payload).unwrap();
+            assert_eq!(req["method"], "terminal.put");
+            assert_eq!(req["params"]["terminal"], "t1");
+            assert_eq!(req["params"]["name"], "pasted-image.png");
+            use base64::Engine as _;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(req["params"]["data"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(decoded, b"png-bytes");
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": { "path": "/tmp/herdr/t1/pasted-image.png", "bytes": 9 }
+            });
+            wire::write_frame(
+                &mut write_half,
+                0,
+                FrameKind::Data,
+                &serde_json::to_vec(&resp).unwrap(),
+            )
+            .await
+            .unwrap();
+        });
+        let epochs = ConnectionEpochs::default();
+        let client = CoreClient::from_stream(client_io, epochs.next_epoch())
+            .await
+            .unwrap();
+        let result = client
+            .terminal_put("t1", "pasted-image.png", b"png-bytes")
+            .await
+            .unwrap();
+        assert_eq!(result.path, "/tmp/herdr/t1/pasted-image.png");
+        assert_eq!(result.bytes, 9);
+        assert!(client.terminal_put("t1", "x", &[]).await.is_err());
+        let _ = client.server_stop().await;
+        server.await.unwrap();
+    }
 }

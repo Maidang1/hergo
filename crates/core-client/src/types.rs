@@ -440,6 +440,8 @@ pub struct NetworkStatusResult {
     #[serde(default)]
     pub network_id: Option<String>,
     #[serde(default)]
+    pub cloud_url: Option<String>,
+    #[serde(default)]
     pub own_key: Option<String>,
     #[serde(default)]
     pub own_name: Option<String>,
@@ -452,11 +454,129 @@ pub struct NetworkStatusResult {
     #[serde(default)]
     pub sync_error: Option<String>,
     #[serde(default)]
-    pub members: Vec<Value>,
+    pub members: Vec<NetworkMemberView>,
     #[serde(default)]
     pub relays: Vec<Value>,
     #[serde(default)]
-    pub blocked: Vec<Value>,
+    pub blocked: Vec<NetworkBlockedMember>,
+}
+
+/// One device in the Iroh network as `network.status` reports it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkMemberView {
+    pub key: String,
+    #[serde(default)]
+    pub fingerprint: String,
+    pub name: String,
+    #[serde(default)]
+    pub admin: bool,
+    #[serde(default)]
+    pub is_self: bool,
+    #[serde(default)]
+    pub blocked: bool,
+    #[serde(default)]
+    pub inbound: String,
+    #[serde(default)]
+    pub outbound: String,
+    #[serde(default)]
+    pub core_id: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+}
+
+/// A network device blocked locally on this core.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkBlockedMember {
+    pub key: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkLoginStartResult {
+    pub url: String,
+    pub user_code: String,
+    pub expires_in_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkLoginWaitResult {
+    pub network_id: String,
+    pub name: String,
+    pub cloud_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkLoginCancelResult {
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayEndpointView {
+    pub url: String,
+    #[serde(default)]
+    pub qad_port: Option<u16>,
+    #[serde(default)]
+    pub ca_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkRelaysResult {
+    pub relays: Vec<RelayEndpointView>,
+    pub rev: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MachineAccessOptions {
+    pub admin: Option<bool>,
+    pub extend: Option<String>,
+    pub inbound: Option<String>,
+    pub outbound: Option<String>,
+    pub no_expiry: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkAccessResult {
+    pub key: String,
+    pub name: String,
+    pub admin: bool,
+    pub inbound: String,
+    pub outbound: String,
+    pub rev: u64,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkBlockResult {
+    pub key: String,
+    pub blocked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileReadResult {
+    pub text: String,
+    pub first: u64,
+    pub last: u64,
+    pub lines: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileResult {
+    pub path: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Edit {
+    pub old: String,
+    pub new: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PutResult {
+    pub path: String,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -570,5 +690,39 @@ mod tests {
         assert!(res.automatic_input);
         assert!(!res.resize_notifications);
         assert!(!res.size_control);
+    }
+
+    #[test]
+    fn decodes_network_login_and_file_shapes() {
+        let start: NetworkLoginStartResult = serde_json::from_value(serde_json::json!({
+            "url": "https://cloud.example/approve",
+            "user_code": "ABCD-EFGH",
+            "expires_in_secs": 600
+        }))
+        .unwrap();
+        assert_eq!(start.user_code, "ABCD-EFGH");
+        let read: FileReadResult = serde_json::from_value(serde_json::json!({
+            "text": "a\nb\n", "first": 1, "last": 2, "lines": 2
+        }))
+        .unwrap();
+        assert_eq!(read.lines, 2);
+        let relays: NetworkRelaysResult = serde_json::from_value(serde_json::json!({
+            "relays": [{"url": "https://relay.example"}], "rev": 3
+        }))
+        .unwrap();
+        assert_eq!(relays.relays[0].qad_port, None);
+        let status: NetworkStatusResult = serde_json::from_value(serde_json::json!({
+            "joined": true,
+            "admin": true,
+            "members": [{
+                "key": "abc", "fingerprint": "aabb", "name": "laptop",
+                "admin": false, "is_self": false, "blocked": false,
+                "inbound": "everyone", "outbound": "everyone"
+            }],
+            "blocked": [{"key": "def", "name": "old-phone"}]
+        }))
+        .unwrap();
+        assert_eq!(status.members[0].name, "laptop");
+        assert_eq!(status.blocked[0].name.as_deref(), Some("old-phone"));
     }
 }

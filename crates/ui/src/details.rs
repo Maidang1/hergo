@@ -125,7 +125,12 @@ pub fn render(
                 })
                 .when_some(terminal.reason.clone(), |el, reason| {
                     el.child(property(theme, "Reason", reason))
-                }),
+                })
+                .child(property(
+                    theme,
+                    "Keep after loss",
+                    if terminal.keep { "Yes" } else { "No" },
+                )),
         );
         let mut status_card = card(theme).child(heading("Program status · OSC 7501"));
         if let Some(status) = &terminal.status {
@@ -182,6 +187,21 @@ pub fn render(
                     theme,
                     sink,
                     UiAction::InterruptTerminal(terminal.address.clone()),
+                    terminal.is_live(),
+                ))
+                .child(button(
+                    "details-keep",
+                    if terminal.keep {
+                        "Stop keeping"
+                    } else {
+                        "Keep after loss"
+                    },
+                    theme,
+                    sink,
+                    UiAction::SetTerminalKeep {
+                        address: terminal.address.clone(),
+                        keep: !terminal.keep,
+                    },
                     terminal.is_live(),
                 ))
                 .child(button(

@@ -17,15 +17,16 @@ use alacritty_terminal::{
     vte::ansi::{Color as AnsiColor, NamedColor, Rgb},
 };
 use gpui::{
-    App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
-    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollDelta, ScrollEvent, ShapedLine, Subscription, Task, Window, div, prelude::*, px,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable,
+    KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, ScrollDelta, ScrollEvent, ShapedLine, Subscription, Task, Window, div, prelude::*, px,
 };
-use herdr_core_client::{AttachStream, Display};
+use herdr_core_client::{AttachStream, ClientError, CoreClient, Display};
 use herdr_prefs::Settings;
 use std::{
     collections::BTreeSet,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -38,6 +39,19 @@ pub enum TerminalEvent {
     OpenLink(LinkTarget),
 }
 impl EventEmitter<TerminalEvent> for TerminalView {}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Notice {
+    text: String,
+    kind: NoticeKind,
+    until: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeKind {
+    Busy,
+    Error,
+}
 
 /// Put this value in a GPUI Entity. Every mutation and all parsing occur on the
 /// UI thread; the attach client handles socket IO on its own Tokio runtime.
@@ -57,6 +71,8 @@ pub struct TerminalView {
     pub(crate) blink_on: bool,
     pub(crate) blink_at: Instant,
     pub(crate) copied_until: Option<Instant>,
+    pub(crate) notice: Option<Notice>,
+    pub(crate) core_client: Option<Arc<CoreClient>>,
     pub(crate) hover_points: BTreeSet<TermPoint>,
     pub(crate) hover_target: Option<LinkTarget>,
     pub(crate) cwd: PathBuf,
@@ -137,6 +153,8 @@ impl TerminalView {
             blink_on: true,
             blink_at: Instant::now(),
             copied_until: None,
+            notice: None,
+            core_client: None,
             hover_points: BTreeSet::new(),
             hover_target: None,
             cwd: PathBuf::new(),
@@ -159,6 +177,10 @@ impl TerminalView {
     pub fn set_directory(&mut self, cwd: impl Into<PathBuf>, home: Option<PathBuf>) {
         self.cwd = cwd.into();
         self.home = home;
+    }
+    /// Installs the core connection used for actions such as `terminal.put` image paste.
+    pub fn set_core_client(&mut self, client: Arc<CoreClient>) {
+        self.core_client = Some(client);
     }
     pub fn terminal(&self) -> &alacritty_terminal::Term<crate::session::EventProxy> {
         &self.session.term
@@ -217,6 +239,14 @@ impl TerminalView {
         }
         if self.copied_until.is_some_and(|until| now >= until) {
             self.copied_until = None;
+            cx.notify();
+        }
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|notice| now >= notice.until)
+        {
+            self.notice = None;
             cx.notify();
         }
     }
@@ -360,6 +390,71 @@ impl TerminalView {
         }
         cx.notify();
     }
+    pub(crate) fn paste_item(&mut self, item: ClipboardItem, cx: &mut Context<Self>) {
+        if self.find.open || self.copy_mode.is_some() {
+            if let Some(text) = item.text() {
+                self.paste_text(&text, cx);
+            }
+            return;
+        }
+        if let Some(text) = item.text()
+            && !text.is_empty()
+        {
+            self.paste_text(&text, cx);
+            return;
+        }
+        let Some(image) = item.entries.iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(image) => Some(image.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        self.paste_image(image.bytes, image.format.extension(), cx);
+    }
+    fn paste_image(&mut self, bytes: Vec<u8>, extension: &'static str, cx: &mut Context<Self>) {
+        let Some(client) = self.core_client.clone() else {
+            self.show_notice(
+                "Image paste is unavailable in this view.".into(),
+                NoticeKind::Error,
+                cx,
+            );
+            return;
+        };
+        let Some(terminal) = self.session.terminal().map(str::to_owned) else {
+            self.show_notice(
+                "Image paste is unavailable until the terminal is attached.".into(),
+                NoticeKind::Error,
+                cx,
+            );
+            return;
+        };
+        let name = format!("pasted-image.{extension}");
+        self.show_notice("Pasting image…".into(), NoticeKind::Busy, cx);
+        cx.spawn(async move |weak, cx| {
+            let result = client.terminal_put(&terminal, &name, &bytes).await;
+            let _ = weak.update(cx, |view, cx| match result {
+                Ok(put) => {
+                    view.notice = None;
+                    let path = quote_path(&put.path);
+                    view.paste_text(&path, cx);
+                }
+                Err(err) => view.show_notice(paste_error(&err), NoticeKind::Error, cx),
+            });
+        })
+        .detach();
+    }
+    pub(crate) fn show_notice(&mut self, text: String, kind: NoticeKind, cx: &mut Context<Self>) {
+        let duration = match kind {
+            NoticeKind::Busy => Duration::from_secs(15),
+            NoticeKind::Error => Duration::from_secs(5),
+        };
+        self.notice = Some(Notice {
+            text,
+            kind,
+            until: Instant::now() + duration,
+        });
+        cx.notify();
+    }
     pub fn open_find(&mut self, cx: &mut Context<Self>) {
         self.copy_mode = None;
         self.prefix_pending = false;
@@ -455,8 +550,8 @@ impl TerminalView {
         } else if command && name == "c" {
             self.copy(cx);
         } else if command && name == "v" {
-            if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                self.paste_text(&text, cx);
+            if let Some(item) = cx.read_from_clipboard() {
+                self.paste_item(item, cx);
             }
         } else if self.find.open || self.copy_mode.as_ref().is_some_and(|s| s.editing_search) {
             match name {
@@ -798,9 +893,37 @@ impl Render for TerminalView {
             .on_scroll(cx.listener(Self::scroll))
             .child(TerminalElement::new(cx.entity()))
             .when(self.find.open, |root| root.child(self.find_bar(cx)))
+            .when_some(self.notice.clone(), |root, notice| {
+                root.child(self.notice_bar(notice))
+            })
     }
 }
 impl TerminalView {
+    fn notice_bar(&self, notice: Notice) -> impl IntoElement {
+        let theme = &self.colors.theme;
+        let color = match notice.kind {
+            NoticeKind::Error => theme.danger,
+            NoticeKind::Busy => theme.text,
+        };
+        div()
+            .absolute()
+            .bottom(px(8.))
+            .left(px(8.))
+            .right(px(8.))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .bg(theme.surface.to_hsla())
+                    .text_color(color.to_hsla())
+                    .text_size(px(12.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(notice.text),
+            )
+    }
     fn find_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = &self.colors.theme;
         div()
@@ -841,5 +964,76 @@ impl TerminalView {
                     .child("×")
                     .on_click(cx.listener(|v, _, _, cx| v.close_find(cx))),
             )
+    }
+}
+
+fn quote_path(path: &str) -> String {
+    if !path.is_empty()
+        && path.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '-' | '.' | '/' | '@' | '%' | '+' | ',' | ':' | '=')
+        })
+    {
+        return path.to_owned();
+    }
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+fn paste_error(err: &ClientError) -> String {
+    if err.is_method_not_found() {
+        return "Image paste needs a newer Herdr server. Update it in Settings.".into();
+    }
+    match err {
+        ClientError::Disconnected => "Image paste failed: not connected to Herdr.".into(),
+        ClientError::Rpc(rpc) => match rpc.kind() {
+            Some("finished") => "Image paste failed: the terminal has finished.".into(),
+            Some("not_found") => "Image paste failed: the terminal no longer exists.".into(),
+            Some("unavailable") | Some("machine_unknown") => {
+                "Image paste failed: the machine is unavailable.".into()
+            }
+            Some("invalid_params") => "Image paste failed: the server rejected the image.".into(),
+            _ => format!("Image paste failed: {}", rpc.message),
+        },
+        _ => format!("Image paste failed: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+    use gpui::ImageFormat;
+
+    #[test]
+    fn images_and_extensions_are_selected_without_touching_text() {
+        let image = gpui::Image {
+            format: ImageFormat::Png,
+            bytes: vec![1, 2, 3],
+            id: 7,
+        };
+        let item = ClipboardItem::new_image(&image);
+        assert!(item.text().is_none());
+        assert!(matches!(item.entries[0], ClipboardEntry::Image(_)));
+        assert_eq!(ImageFormat::Png.extension(), "png");
+        assert_eq!(ImageFormat::Webp.extension(), "webp");
+    }
+
+    #[test]
+    fn paths_are_only_quoted_when_needed() {
+        assert_eq!(
+            quote_path("/tmp/herdr/t1/pasted-image.png"),
+            "/tmp/herdr/t1/pasted-image.png"
+        );
+        assert_eq!(quote_path("/tmp/my image.png"), "'/tmp/my image.png'");
+        assert_eq!(quote_path("/tmp/it's.png"), "'/tmp/it'\\''s.png'");
+    }
+
+    #[test]
+    fn older_servers_get_an_update_hint() {
+        let err = ClientError::Rpc(herdr_core_client::RpcError {
+            code: -32601,
+            message: "method not found".into(),
+            data: None,
+        });
+        assert!(paste_error(&err).contains("newer Herdr"));
     }
 }

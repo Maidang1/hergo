@@ -40,6 +40,9 @@ impl ClientError {
     pub fn is_conflict(&self) -> bool {
         matches!(self, Self::Rpc(err) if err.kind() == Some("conflict"))
     }
+    pub fn is_method_not_found(&self) -> bool {
+        matches!(self, Self::Rpc(err) if err.code == -32601)
+    }
 }
 
 trait AsyncReadWrite: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -551,6 +554,28 @@ impl CoreClient {
             .await
     }
 
+    /// Writes a pasted file beside a live terminal. `terminal.put` types nothing:
+    /// the caller pastes the returned path itself.
+    pub async fn terminal_put(
+        &self,
+        terminal: &str,
+        name: &str,
+        data: &[u8],
+    ) -> Result<PutResult, ClientError> {
+        use base64::Engine as _;
+        if data.is_empty() || data.len() > 8 * 1024 * 1024 {
+            return Err(ClientError::Handshake(
+                "terminal.put data must be between 1 byte and 8 MB".into(),
+            ));
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+        self.call(
+            "terminal.put",
+            &json!({ "terminal": terminal, "name": name, "data": encoded }),
+        )
+        .await
+    }
+
     /// Attaches to a live terminal, registering its channel in the reader loop
     /// atomically before returning `AttachStream` so early frames are never dropped.
     pub async fn terminal_attach(
@@ -759,6 +784,165 @@ impl CoreClient {
 
     pub async fn network_leave(&self) -> Result<Value, ClientError> {
         self.call_raw("network.leave", json!({})).await
+    }
+
+    /// Starts a hosted login and returns the browser approval URL and code.
+    pub async fn network_login_start(
+        &self,
+        cloud_url: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<NetworkLoginStartResult, ClientError> {
+        let mut params = serde_json::Map::new();
+        if let Some(url) = cloud_url {
+            params.insert("cloud_url".into(), json!(url));
+        }
+        if let Some(name) = name {
+            params.insert("name".into(), json!(name));
+        }
+        self.call("network.login.start", &Value::Object(params))
+            .await
+    }
+
+    /// Waits for hosted login approval and enrolls this device.
+    pub async fn network_login_wait(&self) -> Result<NetworkLoginWaitResult, ClientError> {
+        self.call("network.login.wait", &json!({})).await
+    }
+
+    /// Cancels this core's pending hosted login.
+    pub async fn network_login_cancel(&self) -> Result<NetworkLoginCancelResult, ClientError> {
+        self.call("network.login.cancel", &json!({})).await
+    }
+
+    /// Replaces the self-hosted relay endpoints for this network.
+    pub async fn network_relays(
+        &self,
+        claim_token: Option<&str>,
+        relays: &[RelayEndpointView],
+    ) -> Result<NetworkRelaysResult, ClientError> {
+        let mut params = serde_json::Map::new();
+        if let Some(token) = claim_token {
+            params.insert("claim_token".into(), json!(token));
+        }
+        params.insert("relays".into(), json!(relays));
+        self.call("network.relays", &Value::Object(params)).await
+    }
+
+    /// Updates a network device's inbound/outbound scope, admin role, or expiry.
+    pub async fn machine_access(
+        &self,
+        machine: &str,
+        options: MachineAccessOptions,
+    ) -> Result<NetworkAccessResult, ClientError> {
+        let mut params = serde_json::Map::new();
+        params.insert("machine".into(), json!(machine));
+        if let Some(admin) = options.admin {
+            params.insert("admin".into(), json!(admin));
+        }
+        if let Some(extend) = options.extend {
+            params.insert("extend".into(), json!(extend));
+        }
+        if let Some(inbound) = options.inbound {
+            params.insert("inbound".into(), json!(inbound));
+        }
+        if let Some(outbound) = options.outbound {
+            params.insert("outbound".into(), json!(outbound));
+        }
+        if options.no_expiry {
+            params.insert("no_expiry".into(), json!(true));
+        }
+        self.call("machine.access", &Value::Object(params)).await
+    }
+
+    /// Blocks or unblocks a network device locally on this core.
+    pub async fn machine_block(
+        &self,
+        machine: &str,
+        off: bool,
+    ) -> Result<NetworkBlockResult, ClientError> {
+        let mut params = serde_json::Map::new();
+        params.insert("machine".into(), json!(machine));
+        if off {
+            params.insert("off".into(), json!(true));
+        }
+        self.call("machine.block", &Value::Object(params)).await
+    }
+
+    /// Reads lines of a text file here or on another machine.
+    pub async fn file_read(
+        &self,
+        path: &str,
+        on: Option<&str>,
+        cwd: Option<&str>,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    ) -> Result<FileReadResult, ClientError> {
+        let mut params = serde_json::Map::new();
+        params.insert("path".into(), json!(path));
+        if let Some(on) = on {
+            params.insert("on".into(), json!(on));
+        }
+        if let Some(cwd) = cwd {
+            params.insert("cwd".into(), json!(cwd));
+        }
+        if let Some(offset) = offset {
+            params.insert("offset".into(), json!(offset));
+        }
+        if let Some(limit) = limit {
+            params.insert("limit".into(), json!(limit));
+        }
+        self.call("file.read", &Value::Object(params)).await
+    }
+
+    /// Atomically writes a file here or on another machine.
+    pub async fn file_write(
+        &self,
+        path: &str,
+        data: &[u8],
+        on: Option<&str>,
+        cwd: Option<&str>,
+    ) -> Result<FileResult, ClientError> {
+        use base64::Engine as _;
+        if data.len() > 8 * 1024 * 1024 {
+            return Err(ClientError::Handshake(
+                "file.write data must be at most 8 MB".into(),
+            ));
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+        let mut params = serde_json::Map::new();
+        params.insert("path".into(), json!(path));
+        params.insert("data".into(), json!(encoded));
+        if let Some(on) = on {
+            params.insert("on".into(), json!(on));
+        }
+        if let Some(cwd) = cwd {
+            params.insert("cwd".into(), json!(cwd));
+        }
+        self.call("file.write", &Value::Object(params)).await
+    }
+
+    /// Applies all-or-nothing exact-text edits to a file here or on another machine.
+    pub async fn file_edit(
+        &self,
+        path: &str,
+        edits: &[Edit],
+        on: Option<&str>,
+        cwd: Option<&str>,
+    ) -> Result<FileResult, ClientError> {
+        let mut params = serde_json::Map::new();
+        params.insert("path".into(), json!(path));
+        params.insert("edits".into(), json!(edits));
+        if let Some(on) = on {
+            params.insert("on".into(), json!(on));
+        }
+        if let Some(cwd) = cwd {
+            params.insert("cwd".into(), json!(cwd));
+        }
+        self.call("file.edit", &Value::Object(params)).await
+    }
+
+    /// Returns the server's OpenRPC document.
+    pub async fn rpc_discover(&self) -> Result<Value, ClientError> {
+        self.call_raw("rpc.discover", json!({})).await
     }
 }
 

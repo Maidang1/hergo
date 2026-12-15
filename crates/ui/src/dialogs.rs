@@ -78,6 +78,23 @@ fn initial_inputs(state: &DialogState) -> Inputs {
         Some(DialogKind::SaveLayoutTemplate { suggested_name }) if inputs.primary.is_empty() => {
             inputs.primary.clone_from(suggested_name);
         }
+        Some(DialogKind::SetNetworkRelay { current }) if inputs.primary.is_empty() => {
+            inputs.primary.clone_from(current);
+        }
+        Some(DialogKind::DeviceAccess {
+            inbound,
+            outbound,
+            admin,
+            ..
+        }) => {
+            if inputs.primary.is_empty() {
+                inputs.primary.clone_from(inbound);
+            }
+            if inputs.secondary.is_empty() {
+                inputs.secondary.clone_from(outbound);
+            }
+            inputs.toggle |= *admin;
+        }
         _ => {}
     }
     inputs
@@ -120,6 +137,18 @@ fn validation(kind: &DialogKind, inputs: &Inputs) -> Option<&'static str> {
         {
             Some("Machine names cannot contain spaces or slashes.")
         }
+        DialogKind::SetNetworkRelay { .. }
+            if inputs.primary.trim().is_empty()
+                || !(inputs.primary.trim().starts_with("https://")
+                    || inputs.primary.trim().starts_with("http://")) =>
+        {
+            Some("Enter an http:// or https:// relay URL.")
+        }
+        DialogKind::DeviceAccess { .. }
+            if inputs.primary.trim().is_empty() || inputs.secondary.trim().is_empty() =>
+        {
+            Some("Enter both inbound and outbound access scopes.")
+        }
         _ => None,
     }
 }
@@ -134,6 +163,9 @@ fn title(kind: &DialogKind) -> (&'static str, &'static str) {
         DialogKind::ConfirmCloseWorkspace { .. } => ("Close workspace?", "Close workspace"),
         DialogKind::AddMachine => ("Add machine", "Add machine"),
         DialogKind::CreateNetworkInvite => ("Create network invite", "Create invite"),
+        DialogKind::HostedLogin => ("Join with hosted login", "Start login"),
+        DialogKind::SetNetworkRelay { .. } => ("Set self-hosted relay", "Set relay"),
+        DialogKind::DeviceAccess { .. } => ("Device access", "Update access"),
     }
 }
 
@@ -474,6 +506,79 @@ pub fn render(
                     inputs.toggle,
                 ));
         }
+        DialogKind::HostedLogin => {
+            body = body
+                .child(muted(
+                    theme,
+                    "Approve this device in your browser. Leave the name empty to use the default.",
+                ))
+                .child(field(
+                    &form,
+                    Slot::Primary,
+                    "Device name (optional)",
+                    "This Mac",
+                    sink,
+                    window,
+                    cx,
+                ));
+        }
+        DialogKind::SetNetworkRelay { .. } => {
+            body = body.child(muted(
+                theme,
+                "Replaces this network's self-hosted relay endpoint.",
+            ));
+            body = body.child(field(
+                &form,
+                Slot::Primary,
+                "Relay URL",
+                "https://relay.example",
+                sink,
+                window,
+                cx,
+            ));
+        }
+        DialogKind::DeviceAccess { name, .. } => {
+            body = body
+                .child(muted(theme, format!("Update access rules for “{name}”.")))
+                .child(field(
+                    &form,
+                    Slot::Primary,
+                    "Inbound scope",
+                    "everyone, nobody, or names/keys",
+                    sink,
+                    window,
+                    cx,
+                ))
+                .child(field(
+                    &form,
+                    Slot::Secondary,
+                    "Outbound scope",
+                    "everyone, off, or names/keys",
+                    sink,
+                    window,
+                    cx,
+                ))
+                .child(field(
+                    &form,
+                    Slot::Third,
+                    "Extend expiry (optional)",
+                    "e.g. 2h or 7d",
+                    sink,
+                    window,
+                    cx,
+                ))
+                .child(toggle(
+                    &form,
+                    "Network admin",
+                    theme,
+                    sink,
+                    state.busy,
+                    inputs.toggle,
+                ));
+        }
+    }
+    if let Some(info) = state.info.as_deref() {
+        body = body.child(muted(theme, info.to_owned()));
     }
     if let Some(error) = state.error.as_deref().or_else(|| validation(kind, &inputs)) {
         body = body.child(muted(theme, error.to_owned()).text_color(theme.palette.danger));
@@ -710,6 +815,17 @@ mod tests {
             },
             DialogKind::AddMachine,
             DialogKind::CreateNetworkInvite,
+            DialogKind::HostedLogin,
+            DialogKind::SetNetworkRelay {
+                current: String::new(),
+            },
+            DialogKind::DeviceAccess {
+                machine: "abc".into(),
+                name: "Laptop".into(),
+                inbound: "everyone".into(),
+                outbound: "everyone".into(),
+                admin: false,
+            },
         ];
         for kind in &kinds {
             let (heading, action) = title(kind);

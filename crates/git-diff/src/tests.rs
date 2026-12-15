@@ -2,10 +2,13 @@ use super::*;
 use std::{
     fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
 };
+
+#[cfg(unix)]
+use std::path::Path;
 
 struct Repo {
     path: PathBuf,

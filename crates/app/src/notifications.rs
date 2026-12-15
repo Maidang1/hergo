@@ -1,5 +1,6 @@
 //! Best-effort OS desktop notifications and Dock attention badge helpers.
 
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 
 /// Delivers an OS notification on macOS/Linux without blocking the UI thread.

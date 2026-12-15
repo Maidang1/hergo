@@ -13,8 +13,10 @@ use std::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
 };
+
+#[cfg(unix)]
+use std::time::Duration;
 
 pub(crate) struct Temp {
     pub path: PathBuf,

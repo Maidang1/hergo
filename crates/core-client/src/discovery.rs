@@ -83,12 +83,15 @@ pub fn resolve_hc_binary(explicit: Option<&Path>) -> Result<PathBuf, DiscoveryEr
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let mut dirs_to_check = vec![dir.to_path_buf()];
+        let dir = dir.to_path_buf();
         #[cfg(target_os = "macos")]
-        {
-            dirs_to_check.push(dir.join("../Helpers"));
-            dirs_to_check.push(dir.join("../Resources"));
-        }
+        let dirs_to_check = vec![
+            dir.clone(),
+            dir.join("../Helpers"),
+            dir.join("../Resources"),
+        ];
+        #[cfg(not(target_os = "macos"))]
+        let dirs_to_check = vec![dir];
         for d in dirs_to_check {
             for name in &names {
                 let candidate = d.join(name);

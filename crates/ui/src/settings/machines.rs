@@ -194,6 +194,15 @@ pub fn render(
         ))
         .child(property(
             theme,
+            "Role",
+            if network.enabled {
+                if network.admin { "Admin" } else { "Member" }
+            } else {
+                "Not joined"
+            },
+        ))
+        .child(property(
+            theme,
             "Relay",
             if network.relay_url.is_empty() {
                 "Not reported"
@@ -201,9 +210,30 @@ pub fn render(
                 &network.relay_url
             },
         ))
+        .when(!network.relay_state.is_empty(), |el| {
+            el.child(property(theme, "Relay state", network.relay_state.clone()))
+        })
         .child(
             row()
                 .flex_wrap()
+                .child(button(
+                    "network-login",
+                    "Join with hosted login…",
+                    theme,
+                    sink,
+                    UiAction::OpenDialog(DialogKind::HostedLogin),
+                    !props.busy && !network.enabled,
+                ))
+                .child(button(
+                    "network-relay",
+                    "Set relay…",
+                    theme,
+                    sink,
+                    UiAction::OpenDialog(DialogKind::SetNetworkRelay {
+                        current: network.relay_url.clone(),
+                    }),
+                    !props.busy && network.enabled,
+                ))
                 .child(button(
                     "network-invite",
                     "Create invite…",
@@ -229,6 +259,73 @@ pub fn render(
                     !props.busy && network.enabled,
                 )),
         );
+    if network.members.is_empty() {
+        network_card = network_card.child(muted(theme, "No network devices reported."));
+    }
+    for member in &network.members {
+        let short_key: String = member.key.chars().take(12).collect();
+        let mut role = if member.admin { "Admin" } else { "Member" }.to_owned();
+        if member.is_self {
+            role.push_str(" · this device");
+        }
+        if member.blocked {
+            role.push_str(" · blocked");
+        }
+        let mut row_buttons = row();
+        if !member.is_self {
+            if network.admin && !member.blocked {
+                row_buttons = row_buttons.child(button(
+                    format!("network-access-{}", member.key),
+                    "Access…",
+                    theme,
+                    sink,
+                    UiAction::OpenDialog(DialogKind::DeviceAccess {
+                        machine: member.key.clone(),
+                        name: member.name.clone(),
+                        inbound: if member.inbound.is_empty() {
+                            "everyone".into()
+                        } else {
+                            member.inbound.clone()
+                        },
+                        outbound: if member.outbound.is_empty() {
+                            "everyone".into()
+                        } else {
+                            member.outbound.clone()
+                        },
+                        admin: member.admin,
+                    }),
+                    !props.busy,
+                ));
+            }
+            row_buttons = row_buttons.child(button(
+                format!("network-block-{}", member.key),
+                if member.blocked { "Unblock" } else { "Block" },
+                theme,
+                sink,
+                UiAction::BlockMachine {
+                    machine: member.key.clone(),
+                    off: member.blocked,
+                },
+                !props.busy,
+            ));
+        }
+        network_card = network_card.child(
+            card(theme)
+                .child(heading(member.name.clone()))
+                .child(muted(theme, format!("{role} · key {short_key}")))
+                .when(!member.inbound.is_empty(), |el| {
+                    el.child(property(theme, "Inbound", member.inbound.clone()))
+                })
+                .when(!member.outbound.is_empty(), |el| {
+                    el.child(property(theme, "Outbound", member.outbound.clone()))
+                })
+                .when_some(member.expires_at, |el, expiry| {
+                    el.child(property(theme, "Expires at", expiry.to_string()))
+                })
+                .child(row_buttons),
+        );
+    }
+    network_card = network_card.child(heading("Pending invites"));
     if network.invites.is_empty() {
         network_card = network_card.child(muted(theme, "No pending invites."));
     }

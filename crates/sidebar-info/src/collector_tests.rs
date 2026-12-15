@@ -42,16 +42,26 @@ fn healthy_runner() -> CommandRunner {
     })
 }
 
+/// A path that is absolute on every platform, so Git inspection really runs.
+fn workspace_path(name: &str) -> String {
+    std::env::temp_dir()
+        .join(format!("herdr-collector-{name}"))
+        .to_string_lossy()
+        .into_owned()
+}
+
 #[tokio::test]
 async fn latest_generation_drops_old_work_and_close_stops_delivery() {
     let entered = Arc::new(Notify::new());
     let canceled = Arc::new(Notify::new());
     let healthy = healthy_runner();
+    let old = workspace_path("old");
     let run: CommandRunner = {
         let entered = entered.clone();
         let canceled = canceled.clone();
+        let old = old.clone();
         Arc::new(move |name, args| {
-            if name == "git" && args[1] == "/old" {
+            if name == "git" && args[1] == old {
                 let (entered, canceled) = (entered.clone(), canceled.clone());
                 Box::pin(async move {
                     let _drop = DropSignal(canceled);
@@ -65,12 +75,12 @@ async fn latest_generation_drops_old_work_and_close_stops_delivery() {
     };
     let mut collector = Collector::with_runner(run, no_shell());
     let mut publications = collector.subscribe();
-    let original = source("/old");
+    let original = source(&old);
     collector.update_source(original.clone());
     signal(&entered).await;
     collector.update_source(original);
     assert_eq!(collector.generation(), 1);
-    let mut latest = source("/new");
+    let mut latest = source(&workspace_path("new"));
     latest.target_id = 2;
     collector.update_source(latest);
     signal(&canceled).await;
@@ -78,14 +88,14 @@ async fn latest_generation_drops_old_work_and_close_stops_delivery() {
     assert_eq!(publication.target_id, 2);
     assert_eq!(publication.entries["w"].info.branch, "feature");
     assert_eq!(collector.generation(), 2);
-    collector.update_source(source("/old"));
+    collector.update_source(source(&old));
     signal(&entered).await;
     timeout(Duration::from_secs(1), collector.close())
         .await
         .unwrap();
     signal(&canceled).await;
     assert_eq!(collector.latest().unwrap().target_id, 2);
-    collector.update_source(source("/ignored"));
+    collector.update_source(source(&workspace_path("ignored")));
     assert_eq!(collector.generation(), 3);
 }
 
@@ -139,9 +149,10 @@ async fn collection_deadline_returns_partial_unknown_metadata_and_cancels_jobs()
         })
     };
     assert_eq!(COLLECTION_TIMEOUT, Duration::from_secs(5));
+    let blocked = workspace_path("blocked");
     let start = Instant::now();
     let publication = collect(
-        &source("/blocked"),
+        &source(&blocked),
         &run,
         &no_shell(),
         &mut Cache::default(),
@@ -151,17 +162,17 @@ async fn collection_deadline_returns_partial_unknown_metadata_and_cancels_jobs()
     assert!(start.elapsed() < Duration::from_secs(1));
     signal(&dropped).await;
     let entry = &publication.entries["w"];
-    assert_eq!(entry.info.path, "/blocked");
+    assert_eq!(entry.info.path, blocked);
     assert!(!entry.info.git_known && !entry.info.ports_known && entry.info.branch.is_empty());
 }
 
 #[tokio::test]
 async fn fingerprint_cache_tracks_sources_but_refreshes_metadata() {
     let mut cache = Cache::default();
-    let first = source("/one");
+    let first = source(&workspace_path("one"));
     let before = cache.prepare(&first);
     assert_eq!(before, cache.prepare(&first));
-    let changed = cache.prepare(&source("/two"));
+    let changed = cache.prepare(&source(&workspace_path("two")));
     assert_ne!(
         before.entries["w"].fingerprint,
         changed.entries["w"].fingerprint
@@ -218,7 +229,7 @@ async fn git_concurrency_is_bounded() {
         workspaces: (0..12)
             .map(|i| WorkspaceSource {
                 id: i.to_string(),
-                path: "/repo".into(),
+                path: workspace_path("repo"),
                 ..WorkspaceSource::default()
             })
             .collect(),
@@ -234,7 +245,7 @@ async fn git_concurrency_is_bounded() {
 async fn unchanged_periodic_refresh_reuses_publication() {
     let mut collector = Collector::with_runner(healthy_runner(), no_shell());
     let mut receiver = collector.subscribe();
-    collector.update_source(source("/repo"));
+    collector.update_source(source(&workspace_path("repo")));
     let original = next(&mut receiver).await;
     // This crosses the real refresh interval and ensures an unchanged result
     // neither reallocates the public snapshot nor wakes a UI subscriber.
