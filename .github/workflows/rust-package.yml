@@ -51,7 +51,10 @@ jobs:
         run: |
           hc_bin="${HOME}/.local/bin/hc"
           if [ ! -x "$hc_bin" ]; then
-            hc_bin="$(command -v hc)"
+            hc_bin="${HOME}/.local/bin/herdr-core"
+          fi
+          if [ ! -x "$hc_bin" ]; then
+            hc_bin="$(command -v hc || command -v herdr-core)"
           fi
           ./packaging/bundle-macos.sh \
             --skip-build \
@@ -117,7 +120,10 @@ jobs:
         run: |
           hc_bin="${HOME}/.local/bin/hc"
           if [ ! -x "$hc_bin" ]; then
-            hc_bin="$(command -v hc)"
+            hc_bin="${HOME}/.local/bin/herdr-core"
+          fi
+          if [ ! -x "$hc_bin" ]; then
+            hc_bin="$(command -v hc || command -v herdr-core)"
           fi
           version="${{ steps.version.outputs.version }}"
           stage="dist/stage"
@@ -166,6 +172,10 @@ jobs:
       - name: Install herdr-core (hc) sidecar
         run: |
           irm https://releases.herdr.dev/core/install.ps1 | iex
+          $hcDir = Join-Path $env:LOCALAPPDATA 'Programs\herdr-core'
+          if (Test-Path $hcDir -PathType Container) {
+            Add-Content -Path $env:GITHUB_PATH -Value $hcDir
+          }
 
       - name: Build release binary
         run: cargo build --release --locked --bin herdr-ui
@@ -173,16 +183,39 @@ jobs:
       - name: Package Windows archive
         run: |
           $version = '${{ steps.version.outputs.version }}'
-          $hcBin = Join-Path $env:USERPROFILE '.local\bin\hc.exe'
-          if (-not (Test-Path $hcBin)) {
-            $cmd = Get-Command hc.exe -ErrorAction SilentlyContinue
-            if (-not $cmd) { $cmd = Get-Command hc -ErrorAction SilentlyContinue }
-            if (-not $cmd) { throw 'Could not locate hc.exe after install' }
-            $hcBin = $cmd.Source
+          $candidates = @(
+            (Join-Path $env:LOCALAPPDATA 'Programs\herdr-core\hc.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\herdr-core\herdr-core.exe'),
+            (Join-Path $env:USERPROFILE '.local\bin\hc.exe'),
+            (Join-Path $env:USERPROFILE '.local\bin\herdr-core.exe')
+          )
+          $hcBin = $candidates | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $hcBin) {
+            foreach ($name in 'hc.exe', 'hc', 'herdr-core.exe', 'herdr-core') {
+              $cmd = Get-Command $name -ErrorAction SilentlyContinue
+              if ($cmd -and $cmd.Source -and (Test-Path $cmd.Source -PathType Leaf)) {
+                $hcBin = $cmd.Source
+                break
+              }
+            }
           }
+          if (-not $hcBin) { throw 'Could not locate hc.exe after install' }
+          Write-Host "Using sidecar hc from $hcBin"
+
+          if (Test-Path 'dist\stage') { Remove-Item -Recurse -Force 'dist\stage' }
           $stage = New-Item -ItemType Directory -Force 'dist\stage'
           Copy-Item 'target\release\herdr-ui.exe' (Join-Path $stage.FullName 'herdr-ui.exe')
           Copy-Item $hcBin (Join-Path $stage.FullName 'hc.exe')
+          $hcDir = Split-Path -Parent $hcBin
+          foreach ($extra in 'conpty', 'THIRD-PARTY-NOTICES') {
+            $src = Join-Path $hcDir $extra
+            if (Test-Path $src) {
+              Copy-Item -Recurse -Force $src (Join-Path $stage.FullName $extra)
+            }
+          }
+          & (Join-Path $stage.FullName 'hc.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'Staged hc.exe failed --version check' }
+
           $zipName = "herdr-ui-$version-windows-x86_64.zip"
           $zipPath = Join-Path 'dist' $zipName
           Compress-Archive -Path "$($stage.FullName)\*" -DestinationPath $zipPath -Force
@@ -213,7 +246,7 @@ jobs:
       - name: Combine checksums
         run: |
           cd release-assets
-          cat *-SHA256SUMS | tr -d '\r' > SHA256SUMS
+          cat ./*-SHA256SUMS | tr -d '\r' > SHA256SUMS
 
       - name: Publish GitHub release
         env:

@@ -58,7 +58,7 @@ pub fn normalize_session(raw: Option<&str>) -> Result<String, DiscoveryError> {
 /// 1. Explicit `CoreTarget.hc_bin`
 /// 2. `HC_BIN` / `HERDR_CORE_BIN` environment variables
 /// 3. Bundled sidecar adjacent to `current_exe()` (or macOS `../Helpers/{hc,herdr-core}`)
-/// 4. `~/.local/bin/{hc,herdr-core}`
+/// 4. `~/.local/bin/{hc,herdr-core}` (and `%LOCALAPPDATA%\Programs\herdr-core` on Windows)
 /// 5. `PATH` lookup for `hc` / `herdr-core`
 pub fn resolve_hc_binary(explicit: Option<&Path>) -> Result<PathBuf, DiscoveryError> {
     let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
@@ -105,6 +105,17 @@ pub fn resolve_hc_binary(explicit: Option<&Path>) -> Result<PathBuf, DiscoveryEr
     if let Some(home) = dirs::home_dir() {
         for name in &names {
             let candidate = home.join(".local/bin").join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    if let Some(local_data) = dirs::data_local_dir() {
+        let install_dir = local_data.join("Programs").join("herdr-core");
+        for name in &names {
+            let candidate = install_dir.join(name);
             if candidate.is_file() {
                 return Ok(candidate);
             }
