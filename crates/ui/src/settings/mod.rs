@@ -588,6 +588,18 @@ const fn section_icon(section: SettingsSection) -> Icon {
     }
 }
 
+const fn section_description(section: SettingsSection) -> &'static str {
+    match section {
+        SettingsSection::Appearance => "Colors and window appearance.",
+        SettingsSection::Terminal => "Typography, cursor, and terminal behavior.",
+        SettingsSection::Notifications => "Reminders, toast cards, and system notifications.",
+        SettingsSection::CoreRuntime => "Connection, session, and hc configuration.",
+        SettingsSection::Templates => "Launch and manage workspace templates.",
+        SettingsSection::Machines => "SSH hosts, remote cores, and Iroh network devices.",
+        SettingsSection::About => "App version, updates, and shortcuts.",
+    }
+}
+
 pub fn render(
     props: &SettingsProps,
     sink: &UiCommandSink,
@@ -613,7 +625,9 @@ pub fn render(
         let active = section == props.section;
         let nav_sink = sink.clone();
         let key_sink = sink.clone();
-        let fill = if theme.window_active {
+        let fill = if active {
+            p.accent.alpha(if theme.is_dark { 0.20 } else { 0.12 })
+        } else if theme.window_active {
             p.row_selected
         } else {
             p.selected
@@ -626,11 +640,11 @@ pub fn render(
             .aria_selected(active)
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(10.))
             .w_full()
-            .h(px(30.))
+            .h(px(32.))
             .px(px(10.))
-            .rounded(px(7.))
+            .rounded(px(8.))
             .cursor_pointer()
             .tab_index(0)
             .when(active, |d| {
@@ -640,7 +654,7 @@ pub fn render(
             .focus_visible(move |d| d.border_1().border_color(p.focus))
             .text_size(px(13.))
             .text_color(if active { p.text } else { p.secondary })
-            .child(section_icon(section).svg(icon_color).size(px(14.)))
+            .child(section_icon(section).svg(icon_color).size(px(15.)))
             .child(div().flex_1().truncate().child(section.label()))
             .when(
                 section == SettingsSection::About && props.app_update.available_version().is_some(),
@@ -687,7 +701,7 @@ pub fn render(
     let sidebar_rail = div()
         .flex()
         .flex_col()
-        .w(px(216.))
+        .w(px(228.))
         .h_full()
         .flex_shrink_0()
         .bg(p.shell.to_hsla())
@@ -697,12 +711,24 @@ pub fn render(
             div()
                 .flex()
                 .items_center()
-                .h(px(48.))
+                .gap(px(9.))
+                .h(px(68.))
                 .px(px(16.))
                 .flex_shrink_0()
                 .child(
                     div()
-                        .text_size(px(14.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(26.))
+                        .flex_shrink_0()
+                        .rounded(px(7.))
+                        .bg(p.accent.alpha(0.15).to_rgba())
+                        .child(Icon::Settings.svg(p.accent).size(px(15.))),
+                )
+                .child(
+                    div()
+                        .text_size(px(15.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text)
                         .child("Settings"),
@@ -716,17 +742,17 @@ pub fn render(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .px(px(10.))
-                .py(px(4.))
-                .gap(px(2.))
+                .px(px(12.))
+                .py(px(6.))
+                .gap(px(3.))
                 .children(navigation),
         )
         .child(
             div()
                 .flex()
                 .items_center()
-                .h(px(44.))
-                .px(px(10.))
+                .h(px(52.))
+                .px(px(12.))
                 .flex_shrink_0()
                 .border_t_1()
                 .border_color(p.border)
@@ -739,9 +765,9 @@ pub fn render(
                         .items_center()
                         .gap(px(8.))
                         .w_full()
-                        .h(px(28.))
+                        .h(px(32.))
                         .px(px(10.))
-                        .rounded(px(6.))
+                        .rounded(px(8.))
                         .text_size(px(12.))
                         .text_color(if can_reset { p.secondary } else { p.disabled })
                         .when(can_reset, |d| {
@@ -750,7 +776,11 @@ pub fn render(
                                 .hover(move |s| s.bg(gpui::Hsla::from(p.hover)))
                                 .focus_visible(move |s| s.border_1().border_color(p.focus))
                         })
-                        .child(Icon::RotateCw.svg(p.secondary).size(px(13.)))
+                        .child(
+                            Icon::RotateCw
+                                .svg(if can_reset { p.secondary } else { p.disabled })
+                                .size(px(13.)),
+                        )
                         .child("Reset defaults")
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
@@ -767,23 +797,38 @@ pub fn render(
         .flex_1()
         .min_w_0()
         .h_full()
-        .bg(p.content.to_hsla())
+        .bg(p.grouped.to_hsla())
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .h(px(48.))
-                .px(px(20.))
+                .gap(px(16.))
+                .h(px(72.))
+                .px(px(24.))
                 .flex_shrink_0()
                 .border_b_1()
                 .border_color(p.border)
                 .child(
                     div()
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text)
-                        .child(props.section.label()),
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(17.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child(props.section.label()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(p.secondary)
+                                .truncate()
+                                .child(section_description(props.section)),
+                        ),
                 )
                 .child(crate::chrome::icon_button(
                     "settings-close",
@@ -796,14 +841,16 @@ pub fn render(
                 )),
         )
         .child(
-            column()
+            div()
                 .id("settings-content")
+                .flex()
+                .flex_col()
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .px(px(20.))
-                .py(px(18.))
-                .gap(px(16.))
+                .px(px(24.))
+                .py(px(20.))
+                .gap(px(18.))
                 .child(content),
         )
         .child(
@@ -811,8 +858,8 @@ pub fn render(
                 .flex()
                 .items_center()
                 .justify_between()
-                .h(px(36.))
-                .px(px(20.))
+                .h(px(40.))
+                .px(px(24.))
                 .flex_shrink_0()
                 .border_t_1()
                 .border_color(p.border)
@@ -870,15 +917,15 @@ pub fn render(
                 })
                 .flex()
                 .flex_row()
-                .w(px(880.))
+                .w(px(980.))
                 .max_w_full()
-                .h(px(620.))
+                .h(px(680.))
                 .max_h_full()
                 .overflow_hidden()
-                .bg(p.content.to_hsla())
+                .bg(p.grouped.to_hsla())
                 .text_color(p.text)
                 .text_size(px(13.))
-                .rounded(px(12.))
+                .rounded(px(14.))
                 .border_1()
                 .border_color(p.border)
                 .shadow(vec![
