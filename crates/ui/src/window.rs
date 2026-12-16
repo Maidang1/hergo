@@ -243,6 +243,7 @@ pub struct MainWindow {
 
     _tick_task: Task<()>,
     _appearance_sub: Option<Subscription>,
+    _activation_sub: Option<Subscription>,
 }
 
 impl MainWindow {
@@ -297,6 +298,13 @@ impl MainWindow {
         let focus = cx.focus_handle();
         let appearance_sub = Some(cx.observe_window_appearance(window, |this, window, cx| {
             this.refresh_theme(window, cx);
+        }));
+        let activation_sub = Some(cx.observe_window_activation(window, |this, window, cx| {
+            let active = window.is_window_active();
+            if this.theme.window_active != active {
+                this.theme.window_active = active;
+                cx.notify();
+            }
         }));
 
         let agent_filter = match settings.agent_view.as_str() {
@@ -426,6 +434,7 @@ impl MainWindow {
             app_update: AppUpdateState::default(),
             _tick_task: tick_task,
             _appearance_sub: appearance_sub,
+            _activation_sub: activation_sub,
         };
         win.recompute_projection(window);
         win
@@ -6460,6 +6469,7 @@ pub struct PlainWindow {
     themes: HerdrThemes,
     settings: Settings,
     _appearance_sub: Subscription,
+    _activation_sub: Subscription,
 }
 
 impl PlainWindow {
@@ -6500,6 +6510,14 @@ impl PlainWindow {
             cx.notify();
         });
 
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            let active = window.is_window_active();
+            if this.theme.window_active != active {
+                this.theme.window_active = active;
+                cx.notify();
+            }
+        });
+
         let _ = config.target;
         Self {
             tokio: config.tokio,
@@ -6517,6 +6535,7 @@ impl PlainWindow {
             themes,
             settings,
             _appearance_sub: appearance_sub,
+            _activation_sub: activation_sub,
         }
     }
 
