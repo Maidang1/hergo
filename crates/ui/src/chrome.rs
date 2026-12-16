@@ -2,7 +2,6 @@
 use gpui::{
     AnyElement, App, Div, ElementId, Stateful, Window, WindowControlArea, div, prelude::*, px,
 };
-use gpui_component::tooltip::Tooltip;
 use herdr_design::Icon;
 
 use crate::state::{
@@ -60,7 +59,6 @@ pub(crate) fn spinning_icon_button(
         })
         .active(move |d| d.bg(gpui::Hsla::from(p.pressed)))
         .focus_visible(move |d| d.border_2().border_color(p.focus))
-        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
         .child(
             icon.svg(if selected { p.text } else { p.secondary })
                 .size(px(14.))

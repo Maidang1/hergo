@@ -200,31 +200,86 @@ fn terminal_font(view: &TerminalView) -> Font {
     font.weight = FontWeight(view.settings.font_weight as f32);
     font
 }
-fn text_run(font: &Font, color: Color, flags: Flags, len: usize, hover: bool) -> TextRun {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TextStyleKey {
+    color: Color,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    undercurl: bool,
+    strikethrough: bool,
+}
+
+impl TextStyleKey {
+    fn new(color: Color, flags: Flags, hover: bool) -> Self {
+        Self {
+            color,
+            bold: flags.contains(Flags::BOLD),
+            italic: flags.contains(Flags::ITALIC),
+            underline: flags.intersects(Flags::ALL_UNDERLINES) || hover,
+            undercurl: flags.contains(Flags::UNDERCURL),
+            strikethrough: flags.contains(Flags::STRIKEOUT),
+        }
+    }
+}
+
+struct PendingText {
+    row: usize,
+    col: usize,
+    text: String,
+    style: TextStyleKey,
+}
+
+fn text_run_styled(font: &Font, style: TextStyleKey, len: usize) -> TextRun {
     let mut font = font.clone();
-    if flags.contains(Flags::BOLD) {
+    if style.bold {
         font.weight = FontWeight::BOLD;
     }
-    if flags.contains(Flags::ITALIC) {
+    if style.italic {
         font.style = gpui::FontStyle::Italic;
     }
+    let color = style.color.to_hsla();
     TextRun {
         len,
         font,
-        color: color.to_hsla(),
+        color,
         background_color: None,
-        underline: (flags.intersects(Flags::ALL_UNDERLINES) || hover).then_some(UnderlineStyle {
+        underline: style.underline.then_some(UnderlineStyle {
             thickness: px(1.),
-            color: Some(color.to_hsla()),
-            wavy: flags.contains(Flags::UNDERCURL),
+            color: Some(color),
+            wavy: style.undercurl,
         }),
-        strikethrough: flags
-            .contains(Flags::STRIKEOUT)
-            .then_some(StrikethroughStyle {
-                thickness: px(1.),
-                color: Some(color.to_hsla()),
-            }),
+        strikethrough: style.strikethrough.then_some(StrikethroughStyle {
+            thickness: px(1.),
+            color: Some(color),
+        }),
     }
+}
+
+fn text_run(font: &Font, color: Color, flags: Flags, len: usize, hover: bool) -> TextRun {
+    text_run_styled(font, TextStyleKey::new(color, flags, hover), len)
+}
+
+/// Repeated cell color pairs dominate terminal frames, so cache the contrast
+/// adjustment instead of recomputing luminance for every cell.
+fn ensure_contrast_cached(
+    fg: Color,
+    bg: Color,
+    minimum: f32,
+    cache: &mut Vec<(Color, Color, Color)>,
+) -> Color {
+    if cache.len() < 64 {
+        for &(cached_fg, cached_bg, result) in cache.iter() {
+            if cached_fg == fg && cached_bg == bg {
+                return result;
+            }
+        }
+    }
+    let result = ensure_contrast(fg, bg, minimum);
+    if cache.len() < 64 {
+        cache.push((fg, bg, result));
+    }
+    result
 }
 fn shape(
     text: String,
@@ -279,11 +334,14 @@ fn build_frame(view: &mut TerminalView, window: &Window) -> TerminalFrame {
                 }
             }
         }
-        let cells: Vec<_> = content.display_iter.collect();
+        let cursor = content.cursor;
         let cols = view.session.term.columns();
+        let minimum_contrast = view.settings.minimum_contrast;
+        let hover_active = !view.hover_points.is_empty();
+        let mut contrast_cache: Vec<(Color, Color, Color)> = Vec::new();
         let mut bg_run: Option<(usize, usize, usize, Color)> = None;
-        let mut text_pending: Option<(usize, usize, String, TextRun)> = None;
-        for indexed in cells {
+        let mut text_pending: Option<PendingText> = None;
+        for indexed in content.display_iter {
             let p = indexed.point;
             let cell = indexed.cell;
             let row = (p.line.0 + offset as i32) as usize;
@@ -314,7 +372,7 @@ fn build_frame(view: &mut TerminalView, window: &Window) -> TerminalFrame {
             {
                 bg = theme.selection;
             }
-            fg = ensure_contrast(fg, bg, view.settings.minimum_contrast);
+            fg = ensure_contrast_cached(fg, bg, minimum_contrast, &mut contrast_cache);
             match &mut bg_run {
                 Some((r, _, end, color)) if *r == row && *end == col && *color == bg => *end += 1,
                 _ => {
@@ -328,46 +386,82 @@ fn build_frame(view: &mut TerminalView, window: &Window) -> TerminalFrame {
             {
                 continue;
             }
-            let text = cell_text(cell);
-            let hover = view.hover_points.contains(&base);
-            let run = text_run(&font, fg, cell.flags, text.len(), hover);
+            let hover = hover_active && view.hover_points.contains(&base);
+            let style = TextStyleKey::new(fg, cell.flags, hover);
             // Batch simple narrow characters. Complex graphemes are shaped as a
             // whole at their exact grid position and occupy one or two cells.
             let simple = cell.c.is_ascii()
                 && cell.zerowidth().is_none()
                 && !cell.flags.contains(Flags::WIDE_CHAR);
             if simple {
+                let ch = if cell.flags.contains(Flags::HIDDEN) {
+                    ' '
+                } else {
+                    cell.c
+                };
                 match &mut text_pending {
-                    Some((r, start, buffer, previous))
-                        if *r == row
-                            && *start + buffer.len() == col
-                            && previous.font == run.font
-                            && previous.color == run.color
-                            && previous.underline == run.underline
-                            && previous.strikethrough == run.strikethrough =>
+                    Some(pending)
+                        if pending.row == row
+                            && pending.col + pending.text.len() == col
+                            && pending.style == style =>
                     {
-                        buffer.push_str(&text);
-                        previous.len += text.len();
+                        pending.text.push(ch);
                     }
                     _ => {
-                        flush_text(view, &mut frame, &mut text_pending, font_size, window);
-                        text_pending = Some((row, col, text, run));
+                        flush_text(
+                            view,
+                            &mut frame,
+                            &mut text_pending,
+                            &font,
+                            font_size,
+                            window,
+                        );
+                        let mut text = String::with_capacity(16);
+                        text.push(ch);
+                        text_pending = Some(PendingText {
+                            row,
+                            col,
+                            text,
+                            style,
+                        });
                     }
                 }
             } else {
-                flush_text(view, &mut frame, &mut text_pending, font_size, window);
+                flush_text(
+                    view,
+                    &mut frame,
+                    &mut text_pending,
+                    &font,
+                    font_size,
+                    window,
+                );
+                let text = cell_text(cell);
+                let run = text_run_styled(&font, style, text.len());
                 frame.text.push((
                     rect(view, row, col, 1).origin,
                     shape(text, run, font_size, None, window),
                 ));
             }
             if col + 1 == cols {
-                flush_text(view, &mut frame, &mut text_pending, font_size, window);
+                flush_text(
+                    view,
+                    &mut frame,
+                    &mut text_pending,
+                    &font,
+                    font_size,
+                    window,
+                );
             }
         }
         flush_background(view, &mut frame, &mut bg_run);
-        flush_text(view, &mut frame, &mut text_pending, font_size, window);
-        let cursor = content.cursor;
+        flush_text(
+            view,
+            &mut frame,
+            &mut text_pending,
+            &font,
+            font_size,
+            window,
+        );
         let row = cursor.point.line.0 + offset as i32;
         view.input_origin = rect(view, row.max(0) as usize, cursor.point.column.0, 1).origin;
         if row >= 0
@@ -527,14 +621,16 @@ fn flush_background(
 fn flush_text(
     view: &TerminalView,
     frame: &mut TerminalFrame,
-    pending: &mut Option<(usize, usize, String, TextRun)>,
+    pending: &mut Option<PendingText>,
+    font: &Font,
     font_size: Pixels,
     window: &Window,
 ) {
-    if let Some((row, col, text, run)) = pending.take() {
+    if let Some(pending) = pending.take() {
+        let run = text_run_styled(font, pending.style, pending.text.len());
         frame.text.push((
-            rect(view, row, col, 1).origin,
-            shape(text, run, font_size, Some(view.cell.width), window),
+            rect(view, pending.row, pending.col, 1).origin,
+            shape(pending.text, run, font_size, Some(view.cell.width), window),
         ));
     }
 }

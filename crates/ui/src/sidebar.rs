@@ -11,7 +11,6 @@ use gpui::{
     SpringAnimation, Transformation, Window, WindowControlArea, div, prelude::*, px, radians,
     relative,
 };
-use gpui_component::tooltip::Tooltip;
 use herdr_design::{Color, Icon, MENU_PADDING, Palette, agent_mark};
 use herdr_sidebar_info::Entry;
 use herdr_workspace::machine::{MachineInfo, MachineState};
@@ -134,7 +133,7 @@ fn space_row(
                     .unwrap_or_default()
             }
         });
-    let tooltip = format!(
+    let aria_label = format!(
         "{} · {}{}",
         space.name,
         status_mark::label(space.representative.as_ref()),
@@ -192,9 +191,8 @@ fn space_row(
         .hover(move |d| d.bg(gpui::Hsla::from(if selected { fill } else { p.hover })))
         .focus_visible(move |d| d.border_2().border_color(p.focus))
         .role(gpui::Role::Button)
-        .aria_label(tooltip.clone())
-        .aria_selected(selected)
-        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx));
+        .aria_label(aria_label)
+        .aria_selected(selected);
 
     if two_line {
         row = row
@@ -448,7 +446,7 @@ fn agent_row(
     } else {
         String::new()
     };
-    let tooltip = format!(
+    let aria_label = format!(
         "{} · {}\n{}\n{}",
         agent.title, status_text, agent.cwd, agent.status_msg
     );
@@ -470,9 +468,8 @@ fn agent_row(
         .hover(move |d| d.bg(gpui::Hsla::from(if selected { fill } else { p.hover })))
         .focus_visible(move |d| d.border_2().border_color(p.focus))
         .role(gpui::Role::Button)
-        .aria_label(tooltip.clone())
+        .aria_label(aria_label)
         .aria_selected(selected)
-        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         .when_some(agent_mark(&agent.agent_name), |d, mark| {
             d.child(mark.into_element(props.theme.is_dark, px(15.), p.secondary))
         })

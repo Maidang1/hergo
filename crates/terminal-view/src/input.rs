@@ -70,14 +70,21 @@ impl EntityInputHandler for TerminalView {
             self.input
                 .replace(range, &text.replace(['\r', '\n'], " "), false, None);
             self.local_input_changed();
+            window.notify_text_input_changed(&self.focus);
+            cx.notify();
         } else {
+            let had_local_input = !self.input.text.is_empty() || self.input.marked.is_some();
             self.input.replace(range, text, false, None);
             let committed = std::mem::take(&mut self.input.text);
             self.input = InputBuffer::default();
             self.send(committed.as_bytes());
+            // Plain committed input goes straight to the PTY; the echoed output
+            // repaints the grid. Only repaint early when local composition was visible.
+            if had_local_input {
+                window.notify_text_input_changed(&self.focus);
+                cx.notify();
+            }
         }
-        window.notify_text_input_changed(&self.focus);
-        cx.notify();
     }
     fn replace_and_mark_text_in_range(
         &mut self,

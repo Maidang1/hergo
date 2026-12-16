@@ -405,6 +405,14 @@ impl TerminalView {
         self.session.term.selection = None;
         self.reset_blink();
     }
+    /// Sends terminal input and reports whether local view state changed.
+    fn send_input(&mut self, bytes: &[u8]) -> bool {
+        let offset = self.session.term.grid().display_offset();
+        let selection = self.session.term.selection.is_some();
+        let blink_was_on = self.blink_on;
+        self.send(bytes);
+        !blink_was_on || selection || offset != self.session.term.grid().display_offset()
+    }
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if self.find.open || self.copy_mode.as_ref().is_some_and(|s| s.editing_search) {
             self.input
@@ -664,15 +672,24 @@ impl TerminalView {
             m.control && m.shift
         };
         let mut handled = true;
+        let mut local_change = false;
+        let mut redraw = false;
         if command && name == "f" {
+            local_change = true;
+            redraw = true;
             self.open_find(cx);
         } else if command && name == "c" {
+            redraw = true;
             self.copy(cx);
         } else if command && name == "v" {
+            local_change = true;
+            redraw = true;
             if let Some(item) = cx.read_from_clipboard() {
                 self.paste_item(item, cx);
             }
         } else if self.find.open || self.copy_mode.as_ref().is_some_and(|s| s.editing_search) {
+            local_change = true;
+            redraw = true;
             match name {
                 "escape" | "esc" => {
                     if self.find.open {
@@ -701,6 +718,8 @@ impl TerminalView {
                 _ => handled = false,
             }
         } else if self.copy_mode.is_some() {
+            local_change = true;
+            redraw = true;
             let logical = if m.control {
                 format!("ctrl-{name}")
             } else if m.shift && name.len() == 1 {
@@ -720,6 +739,7 @@ impl TerminalView {
                 self.copy_mode = None;
             }
         } else if self.observing {
+            redraw = true;
             if !m.platform && !m.control {
                 self.show_notice(
                     "Read-only observer mode — switch to interactive to type.".into(),
@@ -732,6 +752,7 @@ impl TerminalView {
         } else if self.prefix_pending {
             self.prefix_pending = false;
             if name == "[" && !m.control && !m.platform {
+                redraw = true;
                 self.enter_copy_mode(cx);
             } else {
                 if let Some(prefix) = &self.prefix
@@ -742,7 +763,7 @@ impl TerminalView {
                         self.settings.option_as_alt,
                     )
                 {
-                    self.send(&bytes);
+                    redraw |= self.send_input(&bytes);
                 }
                 if self
                     .prefix
@@ -755,7 +776,7 @@ impl TerminalView {
                         cfg!(target_os = "macos"),
                         self.settings.option_as_alt,
                     ) {
-                        self.send(&bytes);
+                        redraw |= self.send_input(&bytes);
                     } else {
                         handled = false;
                     }
@@ -767,21 +788,28 @@ impl TerminalView {
             .is_some_and(|p| p.key == key.key && p.modifiers == key.modifiers)
         {
             self.prefix_pending = true;
+            redraw = true;
         } else if let Some(bytes) = encode_key(
             key,
             *self.session.term.mode(),
             cfg!(target_os = "macos"),
             self.settings.option_as_alt,
         ) {
-            self.send(&bytes);
+            // Sending input changes no local cell; the echoed output repaints.
+            // Only redraw for local side effects like blink or scroll reset.
+            redraw |= self.send_input(&bytes);
         } else {
             handled = false;
         }
         if handled {
             cx.stop_propagation();
             window.prevent_default();
-            window.notify_text_input_changed(&self.focus);
-            cx.notify();
+            if local_change {
+                window.notify_text_input_changed(&self.focus);
+            }
+            if redraw {
+                cx.notify();
+            }
         }
     }
     fn move_input_cursor(&mut self, key: &str, shift: bool) {
