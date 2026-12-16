@@ -156,7 +156,7 @@ pub struct MainWindow {
     doc_version: u64,
     doc_in_flight: bool,
     doc_dirty: bool,
-    projection: AppProjection,
+    projection: Arc<AppProjection>,
 
     settings: Settings,
     themes: HerdrThemes,
@@ -205,21 +205,21 @@ pub struct MainWindow {
     collector: Option<SidebarCollector>,
     collector_client: Arc<std::sync::RwLock<Option<Arc<CoreClient>>>>,
     collector_pids: Arc<std::sync::RwLock<BTreeMap<String, u32>>>,
-    sidebar_entries: BTreeMap<String, SidebarInfoEntry>,
+    sidebar_entries: Arc<BTreeMap<String, SidebarInfoEntry>>,
 
     changes_machine: Option<String>,
     changes_repo: Option<String>,
     changes_loading: bool,
     changes_error: Option<String>,
-    changes_data: Changes,
-    changes_commits: Vec<Commit>,
+    changes_data: Arc<Changes>,
+    changes_commits: Arc<Vec<Commit>>,
     changes_commit: Option<String>,
     changes_file: Option<String>,
     changes_layout: DiffLayout,
-    changes_diff: Option<Diff>,
-    changes_highlighted: Option<HighlightedDiff>,
+    changes_diff: Option<Arc<Diff>>,
+    changes_highlighted: Option<Arc<HighlightedDiff>>,
     changes_query: String,
-    changes_search: Option<SearchResults>,
+    changes_search: Option<Arc<SearchResults>>,
     changes_generation: u64,
 
     core_runtime: CoreRuntimeInfo,
@@ -322,7 +322,7 @@ impl MainWindow {
             doc_version: 0,
             doc_in_flight: false,
             doc_dirty: false,
-            projection: AppProjection::default(),
+            projection: Arc::new(AppProjection::default()),
             settings,
             themes,
             theme,
@@ -366,13 +366,13 @@ impl MainWindow {
             collector,
             collector_client,
             collector_pids,
-            sidebar_entries: BTreeMap::new(),
+            sidebar_entries: Arc::new(BTreeMap::new()),
             changes_machine: None,
             changes_repo: None,
             changes_loading: false,
             changes_error: None,
-            changes_data: Changes::default(),
-            changes_commits: Vec::new(),
+            changes_data: Arc::new(Changes::default()),
+            changes_commits: Arc::new(Vec::new()),
             changes_commit: None,
             changes_file: None,
             changes_layout: DiffLayout::Unified,
@@ -1409,9 +1409,9 @@ impl MainWindow {
         if let Some(collector) = &self.collector
             && let Some(pub_snap) = collector.latest()
             && pub_snap.target_id == self.epoch
-            && self.sidebar_entries != pub_snap.entries
+            && self.sidebar_entries.as_ref() != &pub_snap.entries
         {
-            self.sidebar_entries = pub_snap.entries.clone();
+            self.sidebar_entries = Arc::new(pub_snap.entries.clone());
             cx.notify();
         }
 
@@ -1464,7 +1464,11 @@ impl MainWindow {
     }
 
     fn recompute_projection(&mut self, window: &mut Window) {
-        self.projection = AppProjection::build(&self.doc, &self.snapshot, &self.unread_panes);
+        self.projection = Arc::new(AppProjection::build(
+            &self.doc,
+            &self.snapshot,
+            &self.unread_panes,
+        ));
         self.sync_sidebar_collector();
         self.update_window_title(window);
     }
@@ -1631,8 +1635,8 @@ impl MainWindow {
                             .clone()
                             .filter(|f| changes.files.iter().any(|x| &x.path == f))
                             .or_else(|| changes.files.first().map(|f| f.path.clone()));
-                        win.changes_data = changes;
-                        win.changes_commits = commits;
+                        win.changes_data = Arc::new(changes);
+                        win.changes_commits = Arc::new(commits);
                         win.changes_file = next_file.clone();
                         win.changes_diff = None;
                         win.changes_highlighted = None;
@@ -1642,7 +1646,7 @@ impl MainWindow {
                         }
                     }
                     Ok((Err(err), commits)) => {
-                        win.changes_commits = commits;
+                        win.changes_commits = Arc::new(commits);
                         win.changes_error = Some(err.to_string());
                     }
                     Err(err) => {
@@ -1711,9 +1715,10 @@ impl MainWindow {
                     return;
                 }
                 if let Ok(Ok((diff, hl))) = res {
-                    win.changes_search = run_diff_search(&diff, win.changes_layout, &query);
-                    win.changes_diff = Some(diff);
-                    win.changes_highlighted = Some(hl);
+                    win.changes_search =
+                        run_diff_search(&diff, win.changes_layout, &query).map(Arc::new);
+                    win.changes_diff = Some(Arc::new(diff));
+                    win.changes_highlighted = Some(Arc::new(hl));
                     cx.notify();
                 }
             });
@@ -2951,15 +2956,17 @@ impl MainWindow {
                 self.changes_layout = layout;
                 self.changes_search = self
                     .changes_diff
-                    .as_ref()
-                    .and_then(|diff| run_diff_search(diff, layout, &self.changes_query));
+                    .as_deref()
+                    .and_then(|diff| run_diff_search(diff, layout, &self.changes_query))
+                    .map(Arc::new);
             }
             UiAction::SetDiffSearchQuery(query) => {
                 self.changes_query = query.clone();
                 self.changes_search = self
                     .changes_diff
-                    .as_ref()
-                    .and_then(|diff| run_diff_search(diff, self.changes_layout, &query));
+                    .as_deref()
+                    .and_then(|diff| run_diff_search(diff, self.changes_layout, &query))
+                    .map(Arc::new);
             }
             UiAction::StepDiffSearch(_) => {
                 // `changes.rs` maintains its own active search index inside window-keyed state.
@@ -5996,22 +6003,43 @@ impl Render for MainWindow {
                 .or(Some("Connecting to herdr-core (hc)..."))
                 .map(str::to_owned),
         };
-        let changes_props = ChangesProps {
-            theme: self.theme.clone(),
-            open: self.changes_open && !self.zen_mode,
-            repo_machine: self.changes_machine.clone(),
-            repo_dir: self.changes_repo.clone(),
-            loading: self.changes_loading,
-            error: self.changes_error.clone(),
-            changes: self.changes_data.clone(),
-            commits: self.changes_commits.clone(),
-            selected_commit: self.changes_commit.clone(),
-            selected_file: self.changes_file.clone(),
-            layout: self.changes_layout,
-            diff: self.changes_diff.clone(),
-            highlighted: self.changes_highlighted.clone(),
-            search_query: self.changes_query.clone(),
-            search_results: self.changes_search.clone(),
+        let changes_open = self.changes_open && !self.zen_mode;
+        let changes_props = if changes_open {
+            ChangesProps {
+                theme: self.theme.clone(),
+                open: true,
+                repo_machine: self.changes_machine.clone(),
+                repo_dir: self.changes_repo.clone(),
+                loading: self.changes_loading,
+                error: self.changes_error.clone(),
+                changes: self.changes_data.clone(),
+                commits: self.changes_commits.clone(),
+                selected_commit: self.changes_commit.clone(),
+                selected_file: self.changes_file.clone(),
+                layout: self.changes_layout,
+                diff: self.changes_diff.clone(),
+                highlighted: self.changes_highlighted.clone(),
+                search_query: self.changes_query.clone(),
+                search_results: self.changes_search.clone(),
+            }
+        } else {
+            ChangesProps {
+                theme: self.theme.clone(),
+                open: false,
+                repo_machine: None,
+                repo_dir: None,
+                loading: false,
+                error: None,
+                changes: Arc::new(Changes::default()),
+                commits: Arc::new(Vec::new()),
+                selected_commit: None,
+                selected_file: None,
+                layout: self.changes_layout,
+                diff: None,
+                highlighted: None,
+                search_query: String::new(),
+                search_results: None,
+            }
         };
         let details_props = DetailsProps {
             theme: self.theme.clone(),
@@ -6040,13 +6068,21 @@ impl Render for MainWindow {
             prefix: self.prefix.bindings.prefix.clone(),
             filter: self.shortcuts_filter.clone(),
             filtering: self.shortcuts_filtering,
-            entries: self.build_shortcut_entries(),
+            entries: if self.shortcuts_open {
+                self.build_shortcut_entries()
+            } else {
+                Vec::new()
+            },
         };
         let palette_props = PaletteProps {
             theme: self.theme.clone(),
             open: self.palette_open,
             query: self.palette_query.clone(),
-            items: self.build_palette_items(),
+            items: if self.palette_open {
+                self.build_palette_items()
+            } else {
+                Vec::new()
+            },
             selected: self.palette_selected,
         };
         let settings_props = SettingsProps {
@@ -6054,10 +6090,14 @@ impl Render for MainWindow {
             open: self.settings_open,
             section: self.settings_section,
             settings: self.settings.clone(),
-            available_schemes: herdr_design::herdr_theme_names()
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
+            available_schemes: if self.settings_open {
+                herdr_design::herdr_theme_names()
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect()
+            } else {
+                Vec::new()
+            },
             core_runtime: self.core_runtime.clone(),
             templates: self.templates.clone(),
             layout_templates: self.layout_templates.clone(),

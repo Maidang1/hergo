@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tracing::{debug, warn};
 
 const ATTACH_CHANNEL_CAP: usize = 256;
@@ -102,6 +102,7 @@ pub struct CoreClient {
 struct ChannelDispatch {
     tx: mpsc::Sender<AttachEvent>,
     size_tx: watch::Sender<SizeControl>,
+    wake: Arc<Notify>,
 }
 
 enum PendingRequest {
@@ -205,7 +206,9 @@ impl CoreClient {
                         }
                     }
                     OutboundCommand::DropChannel(ch) => {
-                        channels_writer.lock().await.remove(&ch);
+                        if let Some(removed) = channels_writer.lock().await.remove(&ch) {
+                            removed.wake.notify_one();
+                        }
                         sub_channels_writer.lock().await.remove(&ch);
                     }
                     OutboundCommand::Rpc { method, params, tx } => {
@@ -358,6 +361,7 @@ impl CoreClient {
             let mut chs = channels_reader.lock().await;
             for (_, ch) in chs.drain() {
                 let _ = ch.tx.try_send(AttachEvent::Closed(None));
+                ch.wake.notify_one();
             }
         });
 
@@ -1174,16 +1178,22 @@ async fn handle_inbound_frame(
                                     rows: res.terminal.rows,
                                     leads,
                                 });
-                                channels
-                                    .lock()
-                                    .await
-                                    .insert(res.channel, ChannelDispatch { tx: ch_tx, size_tx });
+                                let wake = Arc::new(Notify::new());
+                                channels.lock().await.insert(
+                                    res.channel,
+                                    ChannelDispatch {
+                                        tx: ch_tx,
+                                        size_tx,
+                                        wake: Arc::clone(&wake),
+                                    },
+                                );
                                 let stream = AttachStream::new(
                                     res.channel,
                                     res.terminal.address.clone(),
                                     outbound,
                                     ch_rx,
                                     size_rx,
+                                    wake,
                                     res.size_control,
                                 );
                                 let _ = tx.send(Ok((res, stream)));
@@ -1279,11 +1289,13 @@ async fn handle_inbound_frame(
     match frame.kind {
         FrameKind::Data => {
             let _ = dispatch.tx.send(AttachEvent::Data(frame.payload)).await;
+            dispatch.wake.notify_one();
         }
         FrameKind::SizeControl => {
             if let Ok(sc) = wire::decode_size_control(&frame.payload) {
                 let _ = dispatch.size_tx.send(sc);
                 let _ = dispatch.tx.send(AttachEvent::SizeControl(sc)).await;
+                dispatch.wake.notify_one();
             }
         }
         FrameKind::Resize => {
@@ -1292,6 +1304,7 @@ async fn handle_inbound_frame(
                 let sc = SizeControl { cols, rows, leads };
                 let _ = dispatch.size_tx.send(sc);
                 let _ = dispatch.tx.send(AttachEvent::SizeControl(sc)).await;
+                dispatch.wake.notify_one();
             }
         }
         FrameKind::Close => {
@@ -1301,6 +1314,7 @@ async fn handle_inbound_frame(
                 serde_json::from_slice::<Value>(&frame.payload).ok()
             };
             let _ = dispatch.tx.send(AttachEvent::Closed(reason)).await;
+            dispatch.wake.notify_one();
             chs.remove(&frame.channel);
         }
         _ => {}

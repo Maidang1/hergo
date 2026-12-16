@@ -40,7 +40,7 @@ impl EntityInputHandler for TerminalView {
         self.input.selection = utf8_range(&self.input.text, range);
         self.input.reversed = false;
         window.notify_text_selection_changed(&self.focus);
-        cx.notify();
+        self.redraw(cx);
     }
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
         Some(self.input.text.encode_utf16().count())
@@ -54,7 +54,7 @@ impl EntityInputHandler for TerminalView {
             self.input = InputBuffer::default();
         }
         window.notify_text_input_changed(&self.focus);
-        cx.notify();
+        self.redraw(cx);
     }
     fn replace_text_in_range(
         &mut self,
@@ -71,7 +71,7 @@ impl EntityInputHandler for TerminalView {
                 .replace(range, &text.replace(['\r', '\n'], " "), false, None);
             self.local_input_changed();
             window.notify_text_input_changed(&self.focus);
-            cx.notify();
+            self.redraw(cx);
         } else {
             let had_local_input = !self.input.text.is_empty() || self.input.marked.is_some();
             self.input.replace(range, text, false, None);
@@ -82,7 +82,7 @@ impl EntityInputHandler for TerminalView {
             // repaints the grid. Only repaint early when local composition was visible.
             if had_local_input {
                 window.notify_text_input_changed(&self.focus);
-                cx.notify();
+                self.redraw(cx);
             }
         }
     }
@@ -101,7 +101,7 @@ impl EntityInputHandler for TerminalView {
             .replace(range, &text.replace(['\r', '\n'], " "), true, selected);
         self.local_input_changed();
         window.notify_text_input_changed(&self.focus);
-        cx.notify();
+        self.redraw(cx);
     }
     fn bounds_for_range(
         &mut self,

@@ -39,7 +39,7 @@ pub(crate) fn spinning_icon_button(
     div()
         .id(id)
         .role(gpui::Role::Button)
-        .aria_label(label.clone())
+        .aria_label(label)
         .flex()
         .items_center()
         .justify_center()

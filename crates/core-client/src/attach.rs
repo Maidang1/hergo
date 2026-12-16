@@ -3,7 +3,8 @@
 use crate::types::{Display, RpcError};
 use crate::wire::{self, CREDIT_THRESHOLD, FrameKind, SizeControl, encode_credit, encode_resize};
 use serde_json::Value;
-use tokio::sync::{mpsc, watch};
+use std::sync::Arc;
+use tokio::sync::{Notify, mpsc, watch};
 
 #[derive(Debug)]
 pub(crate) enum OutboundCommand {
@@ -47,6 +48,7 @@ pub struct AttachStream {
     outbound: mpsc::UnboundedSender<OutboundCommand>,
     inbound: mpsc::Receiver<AttachEvent>,
     size_control_rx: watch::Receiver<SizeControl>,
+    wake: Arc<Notify>,
     server_size_control: bool,
     pending_credit: usize,
     closed: bool,
@@ -59,6 +61,7 @@ impl AttachStream {
         outbound: mpsc::UnboundedSender<OutboundCommand>,
         inbound: mpsc::Receiver<AttachEvent>,
         size_control_rx: watch::Receiver<SizeControl>,
+        wake: Arc<Notify>,
         server_size_control: bool,
     ) -> Self {
         Self {
@@ -67,6 +70,7 @@ impl AttachStream {
             outbound,
             inbound,
             size_control_rx,
+            wake,
             server_size_control,
             pending_credit: 0,
             closed: false,
@@ -87,6 +91,11 @@ impl AttachStream {
 
     pub fn server_size_control(&self) -> bool {
         self.server_size_control
+    }
+
+    /// Wakes UI consumers when the reader task queues data, a size update, or closure.
+    pub fn notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.wake)
     }
 
     /// Receives the next attach event and replenishes flow-control `CREDIT`

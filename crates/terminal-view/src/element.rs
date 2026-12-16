@@ -1,3 +1,4 @@
+use crate::find::FindState;
 use crate::{TerminalView, colors::ensure_contrast};
 use alacritty_terminal::{
     grid::Dimensions,
@@ -12,7 +13,7 @@ use gpui::{
     relative, size,
 };
 use herdr_design::Color;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 use unicode_width::UnicodeWidthChar;
 
 /// GPU-painted terminal grid. Layout measures its font, prepaint builds batched
@@ -49,9 +50,9 @@ impl TerminalFrame {
             line_height,
         }
     }
-    fn paint(&mut self, window: &mut Window, cx: &mut App) {
-        for quad in self.backgrounds.drain(..) {
-            window.paint_quad(quad);
+    fn paint_content(&self, window: &mut Window, cx: &mut App) {
+        for quad in &self.backgrounds {
+            window.paint_quad(quad.clone());
         }
         for (origin, line) in &self.text {
             let _ = line.paint(
@@ -63,8 +64,8 @@ impl TerminalFrame {
                 cx,
             );
         }
-        for quad in self.foregrounds.drain(..) {
-            window.paint_quad(quad);
+        for quad in &self.foregrounds {
+            window.paint_quad(quad.clone());
         }
         for (origin, line) in &self.cursor_text {
             let _ = line.paint(
@@ -76,20 +77,59 @@ impl TerminalFrame {
                 cx,
             );
         }
-        if let Some(veil) = self.veil.take() {
-            window.paint_quad(veil);
+    }
+    fn paint_overlays(&self, window: &mut Window, cx: &mut App) {
+        if let Some(veil) = &self.veil {
+            window.paint_quad(veil.clone());
         }
-        for quad in self.overlays.drain(..) {
-            window.paint_quad(quad);
+        for quad in &self.overlays {
+            window.paint_quad(quad.clone());
         }
         for (origin, line) in &self.labels {
             let _ = line.paint(*origin, px(24.), gpui::TextAlign::Left, None, window, cx);
         }
     }
 }
+
+/// The cursor is rebuilt every prepaint so cursor blinking reuses the cached
+/// grid frame instead of rescanning and reshaping the whole terminal.
+struct TerminalCursor {
+    quads: Vec<PaintQuad>,
+    text: Vec<(Point<Pixels>, ShapedLine)>,
+    line_height: Pixels,
+}
+impl TerminalCursor {
+    fn new(line_height: Pixels) -> Self {
+        Self {
+            quads: Vec::new(),
+            text: Vec::new(),
+            line_height,
+        }
+    }
+    fn paint(&self, window: &mut Window, cx: &mut App) {
+        for quad in &self.quads {
+            window.paint_quad(quad.clone());
+        }
+        for (origin, line) in &self.text {
+            let _ = line.paint(
+                *origin,
+                self.line_height,
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+    }
+}
+
+pub struct TerminalPaintState {
+    frame: Arc<TerminalFrame>,
+    cursor: TerminalCursor,
+}
 impl Element for TerminalElement {
     type RequestLayoutState = gpui::Size<Pixels>;
-    type PrepaintState = TerminalFrame;
+    type PrepaintState = TerminalPaintState;
     fn id(&self) -> Option<ElementId> {
         None
     }
@@ -104,8 +144,7 @@ impl Element for TerminalElement {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let view = self.view.read(cx);
-        let font = terminal_font(view);
-        let id = window.text_system().resolve_font(&font);
+        let id = window.text_system().resolve_font(&view.font);
         let font_size = px(view.settings.font_size);
         let width = window
             .text_system()
@@ -135,10 +174,20 @@ impl Element for TerminalElement {
         cell: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) -> TerminalFrame {
+    ) -> TerminalPaintState {
         self.view.update(cx, |view, _| {
             view.configure(bounds, *cell, window);
-            build_frame(view, window)
+            if view.frame_dirty || view.frame_cache.is_none() {
+                view.frame_dirty = false;
+                view.frame_cache = Some(Arc::new(build_frame(view, window)));
+            }
+            let frame = view
+                .frame_cache
+                .as_ref()
+                .expect("terminal frame was just built")
+                .clone();
+            let cursor = build_cursor(view, window);
+            TerminalPaintState { frame, cursor }
         })
     }
     fn paint(
@@ -147,7 +196,7 @@ impl Element for TerminalElement {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
-        frame: &mut TerminalFrame,
+        state: &mut TerminalPaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -164,19 +213,21 @@ impl Element for TerminalElement {
             }
         });
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            frame.paint(window, cx)
+            state.frame.paint_content(window, cx);
+            state.cursor.paint(window, cx);
+            state.frame.paint_overlays(window, cx);
         });
     }
 }
-fn terminal_font(view: &TerminalView) -> Font {
-    let family = if view.settings.font_family.is_empty() {
+pub(crate) fn terminal_font(settings: &herdr_prefs::Settings) -> Font {
+    let family = if settings.font_family.is_empty() {
         if cfg!(target_os = "macos") {
             "Menlo"
         } else {
             "monospace"
         }
     } else {
-        &view.settings.font_family
+        &settings.font_family
     };
     let mut font = font(family.to_owned());
     // Ligatures must not collapse independently addressable terminal columns.
@@ -197,7 +248,7 @@ fn terminal_font(view: &TerminalView) -> Font {
         "PingFang SC".into(),
         "Apple Color Emoji".into(),
     ]));
-    font.weight = FontWeight(view.settings.font_weight as f32);
+    font.weight = FontWeight(settings.font_weight as f32);
     font
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -260,27 +311,6 @@ fn text_run(font: &Font, color: Color, flags: Flags, len: usize, hover: bool) ->
     text_run_styled(font, TextStyleKey::new(color, flags, hover), len)
 }
 
-/// Repeated cell color pairs dominate terminal frames, so cache the contrast
-/// adjustment instead of recomputing luminance for every cell.
-fn ensure_contrast_cached(
-    fg: Color,
-    bg: Color,
-    minimum: f32,
-    cache: &mut Vec<(Color, Color, Color)>,
-) -> Color {
-    if cache.len() < 64 {
-        for &(cached_fg, cached_bg, result) in cache.iter() {
-            if cached_fg == fg && cached_bg == bg {
-                return result;
-            }
-        }
-    }
-    let result = ensure_contrast(fg, bg, minimum);
-    if cache.len() < 64 {
-        cache.push((fg, bg, result));
-    }
-    result
-}
 fn shape(
     text: String,
     run: TextRun,
@@ -316,7 +346,7 @@ fn build_frame(view: &mut TerminalView, window: &Window) -> TerminalFrame {
     frame
         .backgrounds
         .push(fill(view.bounds, background.to_hsla()));
-    let font = terminal_font(view);
+    let font = view.font.clone();
     let font_size = px(view.settings.font_size);
     if view.copy_mode.is_some() {
         build_copy_frame(view, &font, font_size, window, &mut frame);
@@ -324,21 +354,34 @@ fn build_frame(view: &mut TerminalView, window: &Window) -> TerminalFrame {
         let content = view.session.term.renderable_content();
         let offset = content.display_offset;
         let selection = content.selection;
-        let mut matches = BTreeMap::new();
         if view.find.open {
-            for (i, m) in view.find.matches.iter().enumerate() {
-                let line = &view.find.snapshot.lines[m.line];
-                for point in &line.points[m.chars.clone()] {
-                    let active = matches.entry(*point).or_insert(false);
-                    *active |= view.find.selected == Some(i);
-                }
+            let key = (
+                view.find.revision,
+                view.find.selected,
+                offset,
+                view.session.term.screen_lines(),
+            );
+            if view.find_visible_key != Some(key) {
+                view.find_visible =
+                    visible_matches(&view.find, offset, view.session.term.screen_lines());
+                view.find_visible_key = Some(key);
             }
         }
+        let empty_matches = BTreeMap::new();
+        let matches = if view.find.open {
+            &view.find_visible
+        } else {
+            &empty_matches
+        };
         let cursor = content.cursor;
         let cols = view.session.term.columns();
         let minimum_contrast = view.settings.minimum_contrast;
         let hover_active = !view.hover_points.is_empty();
-        let mut contrast_cache: Vec<(Color, Color, Color)> = Vec::new();
+        let mut contrast_cache = std::mem::take(&mut view.contrast_cache);
+        if contrast_cache.len() > 4096 {
+            contrast_cache.clear();
+        }
+        let mut last_contrast: Option<(Color, Color, Color)> = None;
         let mut bg_run: Option<(usize, usize, usize, Color)> = None;
         let mut text_pending: Option<PendingText> = None;
         for indexed in content.display_iter {
@@ -372,11 +415,24 @@ fn build_frame(view: &mut TerminalView, window: &Window) -> TerminalFrame {
             {
                 bg = theme.selection;
             }
-            fg = ensure_contrast_cached(fg, bg, minimum_contrast, &mut contrast_cache);
+            fg = match last_contrast {
+                Some((cached_fg, cached_bg, result)) if cached_fg == fg && cached_bg == bg => {
+                    result
+                }
+                _ => {
+                    let result = contrast_cache.get(&(fg, bg)).copied().unwrap_or_else(|| {
+                        let adjusted = ensure_contrast(fg, bg, minimum_contrast);
+                        contrast_cache.insert((fg, bg), adjusted);
+                        adjusted
+                    });
+                    last_contrast = Some((fg, bg, result));
+                    result
+                }
+            };
             match &mut bg_run {
                 Some((r, _, end, color)) if *r == row && *end == col && *color == bg => *end += 1,
                 _ => {
-                    flush_background(view, &mut frame, &mut bg_run);
+                    flush_background(view, &mut frame, &mut bg_run, background);
                     bg_run = Some((row, col, col + 1, bg));
                 }
             }
@@ -399,31 +455,44 @@ fn build_frame(view: &mut TerminalView, window: &Window) -> TerminalFrame {
                 } else {
                     cell.c
                 };
-                match &mut text_pending {
-                    Some(pending)
-                        if pending.row == row
-                            && pending.col + pending.text.len() == col
-                            && pending.style == style =>
+                let blank = ch == ' ' && !style.underline && !style.strikethrough;
+                if blank {
+                    // A plain space paints no glyph; keep it inside a run only
+                    // when it separates visible characters, never to start one.
+                    if let Some(pending) = &mut text_pending
+                        && pending.row == row
+                        && pending.col + pending.text.len() == col
+                        && pending.style == style
                     {
-                        pending.text.push(ch);
+                        pending.text.push(' ');
                     }
-                    _ => {
-                        flush_text(
-                            view,
-                            &mut frame,
-                            &mut text_pending,
-                            &font,
-                            font_size,
-                            window,
-                        );
-                        let mut text = String::with_capacity(16);
-                        text.push(ch);
-                        text_pending = Some(PendingText {
-                            row,
-                            col,
-                            text,
-                            style,
-                        });
+                } else {
+                    match &mut text_pending {
+                        Some(pending)
+                            if pending.row == row
+                                && pending.col + pending.text.len() == col
+                                && pending.style == style =>
+                        {
+                            pending.text.push(ch);
+                        }
+                        _ => {
+                            flush_text(
+                                view,
+                                &mut frame,
+                                &mut text_pending,
+                                &font,
+                                font_size,
+                                window,
+                            );
+                            let mut text = String::with_capacity(16);
+                            text.push(ch);
+                            text_pending = Some(PendingText {
+                                row,
+                                col,
+                                text,
+                                style,
+                            });
+                        }
                     }
                 }
             } else {
@@ -453,7 +522,8 @@ fn build_frame(view: &mut TerminalView, window: &Window) -> TerminalFrame {
                 );
             }
         }
-        flush_background(view, &mut frame, &mut bg_run);
+        flush_background(view, &mut frame, &mut bg_run, background);
+        view.contrast_cache = contrast_cache;
         flush_text(
             view,
             &mut frame,
@@ -464,67 +534,6 @@ fn build_frame(view: &mut TerminalView, window: &Window) -> TerminalFrame {
         );
         let row = cursor.point.line.0 + offset as i32;
         view.input_origin = rect(view, row.max(0) as usize, cursor.point.column.0, 1).origin;
-        if row >= 0
-            && row < (view.bounds.size.height / view.cell.height).ceil() as i32
-            && cursor.shape != CursorShape::Hidden
-            && !view.find.open
-        {
-            let cell = &view.session.term.grid()[cursor.point];
-            let wide = if cell.flags.contains(Flags::WIDE_CHAR) {
-                2
-            } else {
-                1
-            };
-            let bounds = rect(view, row as usize, cursor.point.column.0, wide);
-            let color = view.colors.default_color(NamedColor::Cursor, dynamic);
-            if !view.focused || cursor.shape == CursorShape::HollowBlock {
-                let outline_color = if view.focused {
-                    color
-                } else {
-                    color.alpha(0.45)
-                };
-                for b in [
-                    Bounds::new(bounds.origin, size(bounds.size.width, px(1.))),
-                    Bounds::new(
-                        point(bounds.left(), bounds.bottom() - px(1.)),
-                        size(bounds.size.width, px(1.)),
-                    ),
-                    Bounds::new(bounds.origin, size(px(1.), bounds.size.height)),
-                    Bounds::new(
-                        point(bounds.right() - px(1.), bounds.top()),
-                        size(px(1.), bounds.size.height),
-                    ),
-                ] {
-                    frame.foregrounds.push(fill(b, outline_color.to_hsla()));
-                }
-            } else if view.blink_on || !view.session.term.cursor_style().blinking {
-                let cursor_bounds = match cursor.shape {
-                    CursorShape::Beam => {
-                        Bounds::new(bounds.origin, size(px(2.), bounds.size.height))
-                    }
-                    CursorShape::Underline => Bounds::new(
-                        point(bounds.left(), bounds.bottom() - px(2.)),
-                        size(bounds.size.width, px(2.)),
-                    ),
-                    _ => bounds,
-                };
-                let mut quad = fill(cursor_bounds, color.to_hsla());
-                match cursor.shape {
-                    CursorShape::Beam => quad.corner_radii = px(1.).into(),
-                    CursorShape::Underline => {}
-                    _ => quad.corner_radii = px(2.).into(),
-                }
-                frame.foregrounds.push(quad);
-                if cursor.shape == CursorShape::Block {
-                    let text = cell_text(cell);
-                    let ink = ensure_contrast(background, color, view.settings.minimum_contrast);
-                    let run = text_run(&font, ink, cell.flags, text.len(), false);
-                    frame
-                        .cursor_text
-                        .push((bounds.origin, shape(text, run, font_size, None, window)));
-                }
-            }
-        }
         if !view.find.open && !view.input.text.is_empty() {
             let text = view.input.text.clone();
             let run = text_run(&font, theme.text, Flags::UNDERLINE, text.len(), false);
@@ -607,12 +616,121 @@ fn build_frame(view: &mut TerminalView, window: &Window) -> TerminalFrame {
     }
     frame
 }
+fn visible_matches(
+    find: &FindState,
+    offset: usize,
+    screen_lines: usize,
+) -> BTreeMap<TermPoint, bool> {
+    let first = -(offset as i32);
+    let last = first + screen_lines as i32 - 1;
+    let mut visible = BTreeMap::new();
+    for (index, m) in find.matches.iter().enumerate() {
+        let Some(line) = find.snapshot.lines.get(m.line) else {
+            continue;
+        };
+        let Some(points) = line.points.get(m.chars.clone()) else {
+            continue;
+        };
+        if !points
+            .iter()
+            .any(|point| point.line.0 >= first && point.line.0 <= last)
+        {
+            continue;
+        }
+        let active = find.selected == Some(index);
+        for point in points {
+            if point.line.0 >= first && point.line.0 <= last {
+                let entry = visible.entry(*point).or_insert(false);
+                *entry |= active;
+            }
+        }
+    }
+    visible
+}
+
+fn build_cursor(view: &TerminalView, window: &Window) -> TerminalCursor {
+    let mut cursor_paint = TerminalCursor::new(view.cell.height);
+    if view.copy_mode.is_some() || view.find.open || !view.input.text.is_empty() {
+        return cursor_paint;
+    }
+    let content = view.session.term.renderable_content();
+    let offset = content.display_offset as i32;
+    let cursor = content.cursor;
+    let row = cursor.point.line.0 + offset;
+    if row < 0
+        || row >= (view.bounds.size.height / view.cell.height).ceil() as i32
+        || cursor.shape == CursorShape::Hidden
+    {
+        return cursor_paint;
+    }
+    let dynamic = view.session.term.colors();
+    let background = view.colors.default_color(NamedColor::Background, dynamic);
+    let color = view.colors.default_color(NamedColor::Cursor, dynamic);
+    let cell = &view.session.term.grid()[cursor.point];
+    let wide = if cell.flags.contains(Flags::WIDE_CHAR) {
+        2
+    } else {
+        1
+    };
+    let bounds = rect(view, row as usize, cursor.point.column.0, wide);
+    if !view.focused || cursor.shape == CursorShape::HollowBlock {
+        let outline_color = if view.focused {
+            color
+        } else {
+            color.alpha(0.45)
+        };
+        for b in [
+            Bounds::new(bounds.origin, size(bounds.size.width, px(1.))),
+            Bounds::new(
+                point(bounds.left(), bounds.bottom() - px(1.)),
+                size(bounds.size.width, px(1.)),
+            ),
+            Bounds::new(bounds.origin, size(px(1.), bounds.size.height)),
+            Bounds::new(
+                point(bounds.right() - px(1.), bounds.top()),
+                size(px(1.), bounds.size.height),
+            ),
+        ] {
+            cursor_paint.quads.push(fill(b, outline_color.to_hsla()));
+        }
+    } else if view.blink_on || !view.session.term.cursor_style().blinking {
+        let cursor_bounds = match cursor.shape {
+            CursorShape::Beam => Bounds::new(bounds.origin, size(px(2.), bounds.size.height)),
+            CursorShape::Underline => Bounds::new(
+                point(bounds.left(), bounds.bottom() - px(2.)),
+                size(bounds.size.width, px(2.)),
+            ),
+            _ => bounds,
+        };
+        let mut quad = fill(cursor_bounds, color.to_hsla());
+        match cursor.shape {
+            CursorShape::Beam => quad.corner_radii = px(1.).into(),
+            CursorShape::Underline => {}
+            _ => quad.corner_radii = px(2.).into(),
+        }
+        cursor_paint.quads.push(quad);
+        if cursor.shape == CursorShape::Block {
+            let text = cell_text(cell);
+            let ink = ensure_contrast(background, color, view.settings.minimum_contrast);
+            let run = text_run(&view.font, ink, cell.flags, text.len(), false);
+            let font_size = px(view.settings.font_size);
+            cursor_paint
+                .text
+                .push((bounds.origin, shape(text, run, font_size, None, window)));
+        }
+    }
+    cursor_paint
+}
+
 fn flush_background(
     view: &TerminalView,
     frame: &mut TerminalFrame,
     pending: &mut Option<(usize, usize, usize, Color)>,
+    background: Color,
 ) {
-    if let Some((row, start, end, color)) = pending.take() {
+    if let Some((row, start, end, color)) = pending.take()
+        && color != background
+    {
         frame
             .backgrounds
             .push(fill(rect(view, row, start, end - start), color.to_hsla()));
@@ -626,7 +744,14 @@ fn flush_text(
     font_size: Pixels,
     window: &Window,
 ) {
-    if let Some(pending) = pending.take() {
+    if let Some(mut pending) = pending.take() {
+        if !pending.style.underline && !pending.style.strikethrough {
+            let trimmed_len = pending.text.trim_end_matches(' ').len();
+            if trimmed_len == 0 {
+                return;
+            }
+            pending.text.truncate(trimmed_len);
+        }
         let run = text_run_styled(font, pending.style, pending.text.len());
         frame.text.push((
             rect(view, pending.row, pending.col, 1).origin,

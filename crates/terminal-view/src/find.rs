@@ -1,5 +1,5 @@
 use crate::text::TextSnapshot;
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use std::ops::Range;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -8,20 +8,19 @@ pub struct Match {
     pub chars: Range<usize>,
 }
 
-/// Literal smart-case search, including overlapping matches. Regex is only
-/// used for Unicode case folding; metacharacters in the query are escaped.
-pub fn find_matches(lines: &[String], query: &str) -> Vec<Match> {
+fn compile(query: &str) -> Option<Regex> {
     if query.is_empty() {
-        return Vec::new();
+        return None;
     }
-    let Ok(re) = RegexBuilder::new(&regex::escape(query))
+    RegexBuilder::new(&regex::escape(query))
         .case_insensitive(!query.chars().any(char::is_uppercase))
         .build()
-    else {
-        return Vec::new();
-    };
+        .ok()
+}
+
+fn collect_matches<'a>(re: &Regex, lines: impl Iterator<Item = &'a str>) -> Vec<Match> {
     let mut matches = Vec::new();
-    for (line, text) in lines.iter().enumerate() {
+    for (line, text) in lines.enumerate() {
         let mut byte = 0;
         let mut char_offset = 0;
         while byte < text.len() {
@@ -40,6 +39,15 @@ pub fn find_matches(lines: &[String], query: &str) -> Vec<Match> {
     matches
 }
 
+/// Literal smart-case search, including overlapping matches. Regex is only
+/// used for Unicode case folding; metacharacters in the query are escaped.
+pub fn find_matches(lines: &[String], query: &str) -> Vec<Match> {
+    let Some(re) = compile(query) else {
+        return Vec::new();
+    };
+    collect_matches(&re, lines.iter().map(String::as_str))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FindState {
     pub open: bool,
@@ -47,20 +55,25 @@ pub struct FindState {
     pub matches: Vec<Match>,
     pub selected: Option<usize>,
     pub(crate) snapshot: TextSnapshot,
+    pub(crate) revision: u64,
+    matcher: Option<(String, Regex)>,
 }
 impl FindState {
     pub fn search(&mut self, snapshot: TextSnapshot, query: String) {
         let same = self.query == query;
         let previous = self.selected.and_then(|i| self.matches.get(i)).cloned();
+        let reuse = self
+            .matcher
+            .as_ref()
+            .is_some_and(|(cached, _)| cached == &query);
+        if !reuse {
+            self.matcher = compile(&query).map(|re| (query.clone(), re));
+        }
         self.query = query;
-        self.matches = find_matches(
-            &snapshot
-                .lines
-                .iter()
-                .map(|l| l.text.clone())
-                .collect::<Vec<_>>(),
-            &self.query,
-        );
+        self.matches = match &self.matcher {
+            Some((_, re)) => collect_matches(re, snapshot.lines.iter().map(|l| l.text.as_str())),
+            None => Vec::new(),
+        };
         self.selected = if same {
             previous.and_then(|p| self.matches.iter().position(|m| *m == p))
         } else {
@@ -68,6 +81,7 @@ impl FindState {
         }
         .or_else(|| self.matches.len().checked_sub(1));
         self.snapshot = snapshot;
+        self.revision = self.revision.wrapping_add(1);
     }
     /// Enter goes toward older output; Shift+Enter toward newer output.
     pub fn step(&mut self, newer: bool) {
@@ -94,6 +108,7 @@ impl FindState {
         self.open = false;
         self.matches.clear();
         self.selected = None;
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 #[cfg(test)]

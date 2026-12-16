@@ -24,13 +24,15 @@ use gpui::{
     ease_out_quint, prelude::*, px,
 };
 use herdr_core_client::{AttachStream, ClientError, CoreClient, Display, SizeControl};
+use herdr_design::Color;
 use herdr_prefs::Settings;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::sync::Notify;
 
 #[derive(Clone, Debug)]
 pub enum TerminalEvent {
@@ -55,12 +57,16 @@ pub(crate) enum NoticeKind {
     Error,
 }
 
+const FIND_REFRESH_INTERVAL: Duration = Duration::from_millis(120);
+
 /// Put this value in a GPUI Entity. Every mutation and all parsing occur on the
 /// UI thread; the attach client handles socket IO on its own Tokio runtime.
 pub struct TerminalView {
     pub(crate) session: TerminalSession,
     pub(crate) settings: Settings,
     pub(crate) colors: TerminalColors,
+    pub(crate) font: gpui::Font,
+    pub(crate) contrast_cache: HashMap<(Color, Color), Color>,
     pub(crate) focus: FocusHandle,
     pub(crate) find: FindState,
     pub(crate) copy_mode: Option<CopyMode>,
@@ -77,6 +83,13 @@ pub struct TerminalView {
     pub(crate) core_client: Option<Arc<CoreClient>>,
     pub(crate) hover_points: BTreeSet<TermPoint>,
     pub(crate) hover_target: Option<LinkTarget>,
+    hover_point: Option<TermPoint>,
+    pub(crate) find_visible: BTreeMap<TermPoint, bool>,
+    pub(crate) find_visible_key: Option<(u64, Option<usize>, usize, usize)>,
+    find_refresh_pending: bool,
+    find_refresh_at: Instant,
+    pub(crate) frame_cache: Option<Arc<crate::element::TerminalFrame>>,
+    pub(crate) frame_dirty: bool,
     pub(crate) cwd: PathBuf,
     pub(crate) home: Option<PathBuf>,
     dragging: bool,
@@ -84,7 +97,8 @@ pub struct TerminalView {
     scroll_remainder: f32,
     prefix: Option<Keystroke>,
     pub(crate) prefix_pending: bool,
-    last_display: Option<Display>,
+    last_display: Option<(Color, Color, Color, [u32; 2])>,
+    wake_local: Arc<Notify>,
     _timer: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -128,22 +142,51 @@ impl TerminalView {
                 cx.notify();
             }),
         ];
+        let wake = stream.as_ref().map(AttachStream::notifier);
+        let wake_local = Arc::new(Notify::new());
+        let task_wake = Arc::clone(&wake_local);
         let timer = cx.spawn(async move |weak, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                if weak.update(cx, |view, cx| view.tick(cx)).is_err() {
-                    break;
+                let deadline = match weak.update(cx, |view, cx| view.tick(cx)) {
+                    Ok(deadline) => deadline,
+                    Err(_) => break,
+                };
+                let wait = deadline.map(|at| at.saturating_duration_since(Instant::now()));
+                match (wake.as_ref(), wait) {
+                    (Some(wake), Some(wait)) => {
+                        let timer = cx.background_executor().timer(wait);
+                        tokio::select! {
+                            _ = wake.notified() => {},
+                            _ = task_wake.notified() => {},
+                            _ = timer => {},
+                        }
+                    }
+                    (Some(wake), None) => {
+                        tokio::select! {
+                            _ = wake.notified() => {},
+                            _ = task_wake.notified() => {},
+                        }
+                    }
+                    (None, Some(wait)) => {
+                        let timer = cx.background_executor().timer(wait);
+                        tokio::select! {
+                            _ = task_wake.notified() => {},
+                            _ = timer => {},
+                        }
+                    }
+                    (None, None) => task_wake.notified().await,
                 }
             }
         });
+        let font = crate::element::terminal_font(&settings);
         let session = TerminalSession::new(stream, &settings);
         session.focus(false);
         Self {
             session,
             settings,
             colors,
+            font,
+            contrast_cache: HashMap::new(),
             focus,
             find: FindState::default(),
             copy_mode: None,
@@ -160,6 +203,13 @@ impl TerminalView {
             core_client: None,
             hover_points: BTreeSet::new(),
             hover_target: None,
+            hover_point: None,
+            find_visible: BTreeMap::new(),
+            find_visible_key: None,
+            find_refresh_pending: false,
+            find_refresh_at: Instant::now(),
+            frame_cache: None,
+            frame_dirty: true,
             cwd: PathBuf::new(),
             home: std::env::var_os("HOME").map(PathBuf::from),
             dragging: false,
@@ -168,6 +218,7 @@ impl TerminalView {
             prefix: Keystroke::parse("ctrl-b").ok(),
             prefix_pending: false,
             last_display: None,
+            wake_local,
             _timer: timer,
             _subscriptions: subscriptions,
         }
@@ -181,6 +232,7 @@ impl TerminalView {
     pub fn set_directory(&mut self, cwd: impl Into<PathBuf>, home: Option<PathBuf>) {
         self.cwd = cwd.into();
         self.home = home;
+        self.hover_point = None;
     }
     /// Installs the core connection used for actions such as `terminal.put` image paste.
     pub fn set_core_client(&mut self, client: Arc<CoreClient>) {
@@ -225,6 +277,10 @@ impl TerminalView {
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.focus, cx);
     }
+    pub(crate) fn redraw(&mut self, cx: &mut Context<Self>) {
+        self.frame_dirty = true;
+        cx.notify();
+    }
     pub fn set_settings(
         &mut self,
         settings: Settings,
@@ -232,48 +288,75 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.session.apply_settings(&settings);
+        self.font = crate::element::terminal_font(&settings);
         self.settings = settings;
         self.colors = colors;
+        self.contrast_cache.clear();
         self.last_display = None;
+        self.frame_dirty = true;
         self.reset_blink();
         cx.notify();
     }
     pub fn feed(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         self.session.feed(bytes);
         self.after_output(cx);
-        cx.notify();
+        self.redraw(cx);
     }
-    fn tick(&mut self, cx: &mut Context<Self>) {
+    /// Polls stream data, advances blink/notice timers, and returns the next
+    /// local deadline so the wake task can sleep until something can change.
+    fn tick(&mut self, cx: &mut Context<Self>) -> Option<Instant> {
         let was_closed = self.session.closed;
         if self.session.poll() {
             self.after_output(cx);
-            cx.notify();
+            self.redraw(cx);
         }
         if !was_closed && self.session.closed {
             cx.emit(TerminalEvent::Closed);
         }
         let now = Instant::now();
-        if self.focused
-            && self.copy_mode.is_none()
-            && self.session.term.cursor_style().blinking
-            && now.duration_since(self.blink_at) >= Duration::from_millis(600)
+        if self.find.open
+            && self.find_refresh_pending
+            && now.duration_since(self.find_refresh_at) >= FIND_REFRESH_INTERVAL
         {
-            self.blink_on = !self.blink_on;
-            self.blink_at = now;
-            cx.notify();
+            self.refresh_find(false);
+            self.find_refresh_pending = false;
+            self.find_refresh_at = now;
+            self.redraw(cx);
         }
-        if self.copied_until.is_some_and(|until| now >= until) {
-            self.copied_until = None;
-            cx.notify();
+        let mut deadline: Option<Instant> = None;
+        if self.focused && self.copy_mode.is_none() && self.session.term.cursor_style().blinking {
+            let next = self.blink_at + Duration::from_millis(600);
+            if now >= next {
+                self.blink_on = !self.blink_on;
+                self.blink_at = now;
+                deadline = Some(now + Duration::from_millis(600));
+                cx.notify();
+            } else {
+                deadline = Some(next);
+            }
         }
-        if self
-            .notice
-            .as_ref()
-            .is_some_and(|notice| now >= notice.until)
-        {
-            self.notice = None;
-            cx.notify();
+        if let Some(until) = self.copied_until {
+            if now >= until {
+                self.copied_until = None;
+                self.frame_dirty = true;
+                cx.notify();
+            } else {
+                deadline = Some(deadline.map_or(until, |d| d.min(until)));
+            }
         }
+        if let Some(notice) = &self.notice {
+            if now >= notice.until {
+                self.notice = None;
+                cx.notify();
+            } else {
+                deadline = Some(deadline.map_or(notice.until, |d| d.min(notice.until)));
+            }
+        }
+        if self.find.open && self.find_refresh_pending {
+            let next = self.find_refresh_at + FIND_REFRESH_INTERVAL;
+            deadline = Some(deadline.map_or(next, |d| d.min(next)));
+        }
+        deadline
     }
     fn after_output(&mut self, cx: &mut Context<Self>) {
         for event in self.session.take_events() {
@@ -328,15 +411,17 @@ impl TerminalView {
             }
         }
         if self.find.open {
-            self.refresh_find(false);
+            self.find_refresh_pending = true;
         }
         self.hover_points.clear();
         self.hover_target = None;
+        self.hover_point = None;
     }
     pub(crate) fn sync_focus(&mut self, window: &Window) {
         let focused = self.focus.is_focused(window) && window.is_window_active();
         if focused != self.focused {
             self.focused = focused;
+            self.frame_dirty = true;
             self.session.term.is_focused = focused;
             self.session.focus(focused);
             if !focused {
@@ -348,6 +433,7 @@ impl TerminalView {
     pub(crate) fn reset_blink(&mut self) {
         self.blink_on = true;
         self.blink_at = Instant::now();
+        self.wake_local.notify_one();
     }
     pub(crate) fn configure(
         &mut self,
@@ -355,8 +441,12 @@ impl TerminalView {
         cell: gpui::Size<Pixels>,
         window: &Window,
     ) {
+        let resized = self.bounds != bounds || self.cell != cell;
         self.bounds = bounds;
         self.cell = cell;
+        if resized {
+            self.frame_dirty = true;
+        }
         self.sync_focus(window);
         let cols = (bounds.size.width / cell.width)
             .floor()
@@ -364,36 +454,41 @@ impl TerminalView {
         let rows = (bounds.size.height / cell.height)
             .floor()
             .clamp(1., u16::MAX as f32) as u16;
+        let before = (
+            self.session.term.columns(),
+            self.session.term.screen_lines(),
+        );
         self.session.fit(GridSize::new(cols, rows));
+        if before
+            != (
+                self.session.term.columns(),
+                self.session.term.screen_lines(),
+            )
+        {
+            self.frame_dirty = true;
+        }
         let dynamic = self.session.term.colors();
-        let display = Display {
-            fg: Some(
-                self.colors
-                    .default_color(NamedColor::Foreground, dynamic)
-                    .to_css(),
-            ),
-            bg: Some(
-                self.colors
-                    .default_color(NamedColor::Background, dynamic)
-                    .to_css(),
-            ),
-            cursor: Some(
-                self.colors
-                    .default_color(NamedColor::Cursor, dynamic)
-                    .to_css(),
-            ),
-            cell: Some([
-                (f32::from(cell.width) * window.scale_factor())
-                    .round()
-                    .max(1.) as u32,
-                (f32::from(cell.height) * window.scale_factor())
-                    .round()
-                    .max(1.) as u32,
-            ]),
-        };
-        if self.last_display.as_ref() != Some(&display) {
+        let fg = self.colors.default_color(NamedColor::Foreground, dynamic);
+        let bg = self.colors.default_color(NamedColor::Background, dynamic);
+        let cursor = self.colors.default_color(NamedColor::Cursor, dynamic);
+        let cell_px = [
+            (f32::from(cell.width) * window.scale_factor())
+                .round()
+                .max(1.) as u32,
+            (f32::from(cell.height) * window.scale_factor())
+                .round()
+                .max(1.) as u32,
+        ];
+        let key = (fg, bg, cursor, cell_px);
+        if self.last_display != Some(key) {
+            let display = Display {
+                fg: Some(fg.to_css()),
+                bg: Some(bg.to_css()),
+                cursor: Some(cursor.to_css()),
+                cell: Some(cell_px),
+            };
             self.session.display(&display);
-            self.last_display = Some(display);
+            self.last_display = Some(key);
         }
     }
     pub(crate) fn send(&mut self, bytes: &[u8]) {
@@ -432,7 +527,7 @@ impl TerminalView {
                 self.session.term.mode().contains(TermMode::BRACKETED_PASTE),
             ));
         }
-        cx.notify();
+        self.redraw(cx);
     }
     pub(crate) fn paste_item(&mut self, item: ClipboardItem, cx: &mut Context<Self>) {
         if self.find.open || self.copy_mode.is_some() {
@@ -580,25 +675,31 @@ impl TerminalView {
             kind,
             until: Instant::now() + duration,
         });
+        self.wake_local.notify_one();
         cx.notify();
     }
     pub fn open_find(&mut self, cx: &mut Context<Self>) {
         self.copy_mode = None;
+        self.wake_local.notify_one();
         self.prefix_pending = false;
         self.find.open = true;
         self.input.set(self.find.query.clone(), true);
         self.refresh_find(true);
-        cx.notify();
+        self.find_refresh_pending = false;
+        self.find_refresh_at = Instant::now();
+        self.redraw(cx);
     }
     pub fn close_find(&mut self, cx: &mut Context<Self>) {
         self.find.close();
+        self.find_refresh_pending = false;
         self.input = InputBuffer::default();
-        cx.notify();
+        self.wake_local.notify_one();
+        self.redraw(cx);
     }
     pub fn find_step(&mut self, newer: bool, cx: &mut Context<Self>) {
         self.find.step(newer);
         self.reveal_match();
-        cx.notify();
+        self.redraw(cx);
     }
     fn refresh_find(&mut self, reveal: bool) {
         self.find.search(
@@ -624,6 +725,8 @@ impl TerminalView {
                 TextSnapshot::capture(&self.session.term),
                 self.input.text.clone(),
             );
+            self.find_refresh_pending = false;
+            self.find_refresh_at = Instant::now();
             self.reveal_match();
         } else if let Some(mode) = &mut self.copy_mode {
             mode.query = self.input.text.clone();
@@ -636,7 +739,7 @@ impl TerminalView {
             &TextSnapshot::capture(&self.session.term).plain_text(),
         ));
         self.prefix_pending = false;
-        cx.notify();
+        self.redraw(cx);
     }
     fn copy(&mut self, cx: &mut Context<Self>) {
         let text = if let Some(mode) = &self.copy_mode {
@@ -655,8 +758,9 @@ impl TerminalView {
     fn copy_text(&mut self, text: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         self.copied_until = Some(Instant::now() + Duration::from_millis(1500));
+        self.wake_local.notify_one();
         cx.emit(TerminalEvent::Copied(text));
-        cx.notify();
+        self.redraw(cx);
     }
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
@@ -737,6 +841,7 @@ impl TerminalView {
             }
             if outcome.exit {
                 self.copy_mode = None;
+                self.wake_local.notify_one();
             }
         } else if self.observing {
             redraw = true;
@@ -808,7 +913,7 @@ impl TerminalView {
                 window.notify_text_input_changed(&self.focus);
             }
             if redraw {
-                cx.notify();
+                self.redraw(cx);
             }
         }
     }
@@ -865,7 +970,7 @@ impl TerminalView {
         }
         self.dragging = true;
         cx.stop_propagation();
-        cx.notify();
+        self.redraw(cx);
     }
     fn mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.copy_mode.is_some() {
@@ -881,7 +986,7 @@ impl TerminalView {
             if let Some(selection) = &mut self.session.term.selection {
                 selection.update(point, side);
             }
-            cx.notify();
+            self.redraw(cx);
         } else {
             let old = self.hover_target.clone();
             if self.bounds.contains(&event.position) {
@@ -889,9 +994,10 @@ impl TerminalView {
             } else {
                 self.hover_points.clear();
                 self.hover_target = None;
+                self.hover_point = None;
             }
             if old != self.hover_target {
-                cx.notify();
+                self.redraw(cx);
             }
         }
     }
@@ -904,9 +1010,12 @@ impl TerminalView {
         if !self.bounds.contains(&event.position) {
             if self.dragging {
                 self.mouse_move(event, window, cx);
-            } else if self.hover_target.take().is_some() {
-                self.hover_points.clear();
-                cx.notify();
+            } else {
+                self.hover_point = None;
+                if self.hover_target.take().is_some() {
+                    self.hover_points.clear();
+                    self.redraw(cx);
+                }
             }
         }
     }
@@ -916,13 +1025,17 @@ impl TerminalView {
             if self.settings.copy_on_select {
                 self.copy(cx);
             }
-            cx.notify();
+            self.redraw(cx);
         }
     }
     fn update_hover(&mut self, position: Point<Pixels>) {
+        let (point, _) = self.grid_point(position);
+        if self.hover_point == Some(point) {
+            return;
+        }
+        self.hover_point = Some(point);
         self.hover_points.clear();
         self.hover_target = None;
-        let (point, _) = self.grid_point(position);
         if let Some(link) = self.session.term.grid()[point].hyperlink() {
             for indexed in self.session.term.grid().display_iter() {
                 if indexed.cell.hyperlink().as_ref() == Some(&link) {
@@ -1021,7 +1134,7 @@ impl TerminalView {
             self.session.term.scroll_display(Scroll::Delta(rows));
         }
         cx.stop_propagation();
-        cx.notify();
+        self.redraw(cx);
     }
 }
 impl Focusable for TerminalView {

@@ -293,7 +293,7 @@ fn cell(
     };
     let text = StyledText::new(line.text.clone()).with_highlights(highlights(
         &line.text,
-        line_spans(line, side, props.highlighted.as_ref()),
+        line_spans(line, side, props.highlighted.as_deref()),
         &hits,
         theme,
     ));
@@ -559,8 +559,8 @@ pub fn render(
     let results = search_results(
         &props.search_query,
         props.layout,
-        props.diff.as_ref(),
-        props.search_results.as_ref(),
+        props.diff.as_deref(),
+        props.search_results.as_deref(),
     );
     let identity = format!(
         "{:?}/{:?}/{:?}/{:?}/{}",
