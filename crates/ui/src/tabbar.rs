@@ -201,13 +201,10 @@ pub fn render(
                         })
                 })
                 .hover(move |d| d.bg(gpui::Hsla::from(if selected { active_bg } else { p.hover })))
-                .when(tab.representative.is_some(), |d| {
-                    d.child(status_mark::render(
-                        tab.representative.as_ref(),
-                        &props.theme,
-                        cx,
-                    ))
-                })
+                .when_some(
+                    status_mark::render(tab.representative.as_ref(), &props.theme, cx),
+                    |d, mark| d.child(mark),
+                )
                 .child(
                     div()
                         .flex()

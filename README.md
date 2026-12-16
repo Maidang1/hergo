@@ -24,7 +24,7 @@ Hergo 使用 Rust（edition 2024）与 [GPUI](https://gpui.rs) 构建，界面�
 - **查看代码改动**：浏览未提交改动和最近 100 条提交，使用单栏或左右对照 diff、语法高亮、搜索及手动刷新。
 - **跟进 AI 编程助手**：按 herdr-core 报告的代理状态展示侧栏 Agent 列表，支持分组、按 All / Attention / Working / Here 过滤，跳到需要处理的窗格，并保留提醒抽屉。
 - **整理布局**：保存当前布局为模板随时套用，也可以在设置里启动 `hc templates` 提供的模板。
-- **调整终端外观**：字体、字号、字重、行高、最小对比度、光标样式与闪烁、Option 作 Alt、选中即复制；配色可选 Morandi Native、跟随 herdr-core 配置或 20 个内置 Herdr 调色板（含 Monokai Pro 与 Monokai Pro Light）。
+- **调整终端外观**：字体、字号、字重、行高、最小对比度、光标样式与闪烁、Option 作 Alt、选中即复制；配色可选 Morandi Native、跟随 herdr-core 配置或 26 个内置调色板（含 Everforest、Flexoki、Ayu 与 Monokai Pro 的亮/暗配对）。
 - **使用纯净终端**：以 `--plain` 打开只有一个本地 shell 的窗口，没有侧栏或标签栏，可随时切回完整窗口。
 - **不收尾的服务**：关闭窗口或退出应用只断开客户端，不会停止 herdr-core 服务或其中的终端。
 
@@ -138,7 +138,7 @@ herdr-core 通过程序自己输出的 OSC 7501 报告代理状态。Hergo 把�
 
 ### 配色与通知
 
-默认配色方案是 `herdr`：读取 herdr-core 的 `config.toml`（缺失时使用内置默认），支持 `auto_switch` 与亮暗中覆盖；解析失败时保留当前配色。也可以在 **Settings → Appearance** 直接选 Morandi Native、Herdr Config，或 20 个内置调色板中的任意一个（catppuccin、tokyo-night、dracula、nord、gruvbox、one-dark、solarized、kanagawa、rose-pine、vesper、monokai-pro 等，均有亮/暗配对）。窗口外观可跟随系统，或强制 Light / Dark。
+默认配色方案是 `herdr`：读取 herdr-core 的 `config.toml`（缺失时使用内置默认），支持 `auto_switch` 与亮暗中覆盖；解析失败时保留当前配色。也可以在 **Settings → Appearance** 直接选 Morandi Native、Herdr Config，或 26 个内置调色板中的任意一个（catppuccin、tokyo-night、dracula、nord、gruvbox、one-dark、solarized、kanagawa、rose-pine、vesper、everforest、flexoki、ayu、monokai-pro 等，均有亮/暗配对）。窗口外观可跟随系统，或强制 Light / Dark。
 
 **Settings → Notifications** 控制提醒的投递方式（Off / In-app / System）、应用内卡片所在的四个角落、0–3600 秒的延迟，以及是否把提醒共享给终端客户端。系统通知在 macOS 走 `osascript`、Linux 走 `notify-send`，Windows 目前不发送，均为尽力而为。
 
@@ -210,7 +210,7 @@ macOS 打包：
 
 第三方代码、图标和品牌标识保留各自的许可证与权利声明：
 
-- [Herdr 配色与 Monokai Pro 主题来源](crates/design/herdr-ATTRIBUTION.md)
-- [Herdr 主题许可证](crates/design/herdr-LICENSE)与 [Monokai Pro MIT 许可证](crates/design/monokai-pro-LICENSE)
+- [Herdr 配色与本地主题（Monokai Pro、Everforest、Flexoki、Ayu）来源](crates/design/herdr-ATTRIBUTION.md)
+- [Herdr 主题许可证](crates/design/herdr-LICENSE)、[Monokai Pro MIT 许可证](crates/design/monokai-pro-LICENSE)，以及 [Everforest](crates/design/everforest-LICENSE)、[Flexoki](crates/design/flexoki-LICENSE)、[Ayu](crates/design/ayu-LICENSE) 的 MIT 许可证
 - [应用图标说明](assets/app/ICON-NOTICE.md)与[界面图标授权](assets/icons/NOTICE.md)
 - [Lobe 图标许可证](assets/licenses/lobe-icons-1.98.0.LICENSE)

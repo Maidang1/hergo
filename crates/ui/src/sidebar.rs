@@ -67,13 +67,6 @@ pub(crate) fn info_summary(entry: &Entry) -> String {
     if i.behind > 0 {
         parts.push(format!("↓{}", i.behind));
     }
-    if let Some(port) = i.ports.first() {
-        parts.push(if i.ports.len() > 1 {
-            format!(":{port} +{}", i.ports.len() - 1)
-        } else {
-            format!(":{port}")
-        });
-    }
     parts.join(" · ")
 }
 
@@ -83,14 +76,6 @@ fn agent_filter_label(filter: AgentFilter) -> &'static str {
         AgentFilter::NeedsAttention => "Attention",
         AgentFilter::Working => "Working",
         AgentFilter::ThisWorkspace => "Here",
-    }
-}
-
-fn ports_summary(ports: &[u16]) -> String {
-    match ports.first() {
-        None => String::new(),
-        Some(port) if ports.len() > 1 => format!(":{port} +{}", ports.len() - 1),
-        Some(port) => format!(":{port}"),
     }
 }
 
@@ -116,7 +101,6 @@ fn space_row(
     let branch = info.map(|i| i.branch.as_str()).unwrap_or("");
     let ahead = info.map_or(0, |i| i.ahead);
     let behind = info.map_or(0, |i| i.behind);
-    let ports = info.map(|i| ports_summary(&i.ports)).unwrap_or_default();
 
     let summary = props
         .sidebar_info
@@ -144,39 +128,29 @@ fn space_row(
         }
     );
 
-    let show_status = matches!(
-        space.representative,
-        Some(
-            ProgramState::Working
-                | ProgramState::Blocked
-                | ProgramState::Error
-                | ProgramState::Done
-        )
-    );
-    let leading = if show_status {
-        status_mark::render(space.representative.as_ref(), &props.theme, cx)
-    } else {
-        let dot_color = if selected {
-            p.accent
-        } else {
-            p.tertiary.alpha(0.42)
-        };
-        div()
-            .size(px(14.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(gpui::Hsla::from(dot_color)),
-            )
-            .into_any_element()
-    };
+    let leading = status_mark::render(space.representative.as_ref(), &props.theme, cx)
+        .unwrap_or_else(|| {
+            let dot_color = if selected {
+                p.accent
+            } else {
+                p.tertiary.alpha(0.42)
+            };
+            div()
+                .size(px(14.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(gpui::Hsla::from(dot_color)),
+                )
+                .into_any_element()
+        });
 
-    let two_line = !branch.is_empty() && (!ports.is_empty() || branch.len() > 12);
+    let two_line = !branch.is_empty() && branch.len() > 12;
     let mut row = div()
         .id(format!("sidebar-space-{}", space.id))
         .flex()
@@ -252,20 +226,7 @@ fn space_row(
                             .text_size(px(11.))
                             .text_color(p.tertiary)
                             .child(branch.to_owned()),
-                    )
-                    .when(!ports.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(3.))
-                                .flex_shrink_0()
-                                .text_size(px(11.))
-                                .text_color(p.success)
-                                .child(Icon::Globe.svg(p.success).size(px(10.)))
-                                .child(ports),
-                        )
-                    }),
+                    ),
             );
     } else {
         row = row
@@ -312,19 +273,6 @@ fn space_row(
                         .text_color(p.warning)
                         .child(format!("↓{behind}")),
                 )
-            })
-            .when(!ports.is_empty(), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(3.))
-                        .flex_shrink_0()
-                        .text_size(px(11.))
-                        .text_color(p.success)
-                        .child(Icon::Globe.svg(p.success).size(px(10.)))
-                        .child(ports),
-                )
             });
     }
 
@@ -345,18 +293,6 @@ fn space_row(
         );
     })
     .into_any_element()
-}
-
-fn format_elapsed(status_ms: Option<u64>, now_ms: u64) -> Option<String> {
-    let since = status_ms?;
-    let secs = now_ms.saturating_sub(since) / 1000;
-    if secs < 60 {
-        Some(format!("{secs}s"))
-    } else if secs < 3600 {
-        Some(format!("{}m", secs / 60))
-    } else {
-        Some(format!("{}h", secs / 3600))
-    }
 }
 
 fn matches_agent_query(query: &str, agent: &AgentProjection) -> bool {
@@ -410,6 +346,18 @@ fn machine_status_badge(
     }
 }
 
+fn format_elapsed(status_ms: Option<u64>, now_ms: u64) -> Option<String> {
+    let since = status_ms?;
+    let secs = now_ms.saturating_sub(since) / 1000;
+    if secs < 60 {
+        Some(format!("{secs}s"))
+    } else if secs < 3600 {
+        Some(format!("{}m", secs / 60))
+    } else {
+        Some(format!("{}h", secs / 3600))
+    }
+}
+
 fn agent_row(
     agent: &AgentProjection,
     grouped: bool,
@@ -430,10 +378,6 @@ fn agent_row(
     let address = agent.address.clone();
     let menu_address = address.clone();
     let status_text = status_mark::label(agent.program_state.as_ref()).to_owned();
-    let status_tint = match agent.program_state.as_ref() {
-        Some(ProgramState::Idle) | None => p.tertiary,
-        other => status_mark::color(other, &p),
-    };
     let indent = (agent.depth.min(4) as f32) * 12.0;
     let elapsed = format_elapsed(agent.status_ms, now_ms);
     let subline = if !agent.status_msg.trim().is_empty() {
@@ -457,9 +401,10 @@ fn agent_row(
         .gap(px(8.))
         .w_full()
         .min_w_0()
-        .pl(px(8. + indent))
+        .pl(px(if grouped { 18. } else { 8. } + indent))
         .pr(px(8.))
-        .py(px(5.))
+        .py(px(3.))
+        .min_h(px(28.))
         .when(agent.depth > 0, |d| d.border_l_1().border_color(p.border))
         .rounded(px(props.theme.shape.row))
         .cursor_pointer()
@@ -543,11 +488,10 @@ fn agent_row(
                 .items_center()
                 .gap(px(5.))
                 .flex_shrink_0()
-                .child(status_mark::render(
-                    agent.program_state.as_ref(),
-                    &props.theme,
-                    cx,
-                ))
+                .when_some(
+                    status_mark::render(agent.program_state.as_ref(), &props.theme, cx),
+                    |d, mark| d.child(mark),
+                )
                 .when(agent.first_message_error.is_some(), |d| {
                     d.child(
                         div()
@@ -564,15 +508,14 @@ fn agent_row(
                             .bg(gpui::Hsla::from(p.warning)),
                     )
                 })
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(status_tint)
-                        .child(match elapsed {
-                            Some(e) => format!("{status_text} · {e}"),
-                            None => status_text,
-                        }),
-                ),
+                .when_some(elapsed, |d, elapsed| {
+                    d.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(p.tertiary)
+                            .child(elapsed),
+                    )
+                }),
         )
         .on_click(move |_, window, cx| {
             emit(
@@ -1153,7 +1096,7 @@ pub fn render(
                 div()
                     .flex()
                     .items_center()
-                    .h(px(22.))
+                    .h(px(26.))
                     .px(px(8.))
                     .gap(px(6.))
                     .child(
@@ -1799,13 +1742,13 @@ mod tests {
         }
     }
     #[test]
-    fn metadata_never_invents_a_branch_or_ports() {
+    fn metadata_summary_leaves_ports_out() {
         let mut entry = Entry::default();
         assert_eq!(info_summary(&entry), "");
         entry.info.path = "/repo".into();
         entry.info.ahead = 2;
         entry.info.ports = vec![3000, 8080];
-        assert_eq!(info_summary(&entry), "/repo · ↑2 · :3000 +1");
+        assert_eq!(info_summary(&entry), "/repo · ↑2");
     }
     #[test]
     fn agent_tabs_include_unread_errors_and_active_workspace_only() {

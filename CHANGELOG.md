@@ -6,6 +6,8 @@
 - Expand `herdr-core` capabilities: remote SSH/via machines with remote Git diff & sidebar info adapters, Iroh mesh network status/invites/hosted login, live terminal watchers, scrollback editor, OpenRPC schema inspector, layout & `hc` templates, image paste, and native motion/animations.
 - Add GitHub Releases update detection and in-app self-updating powered by `gpui-updater-core` (automatic background checks, Settings -> About & Updates panel, sidebar update indicator, OS menu & command palette entries, SHA-256 verification, and in-place restart).
 - Add multi-platform GitHub Actions packaging & release workflow for macOS (`arm64` `.dmg` / `.app.tar.gz`), Linux (`x86_64` `.tar.gz`), and Windows (`x64` `.zip`) with `SHA256SUMS`.
+- Add six restrained local themes with light/dark pairs and terminal ANSI palettes: Everforest, Flexoki, and Ayu.
+
 
 ## 0.0.25
 

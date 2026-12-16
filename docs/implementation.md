@@ -245,8 +245,8 @@ RPC 覆盖：`server.status/stop/restart`（含全新环境重启与 `hc update`
 `crates/design`：
 
 - `Palette`（`palette.rs`）：语义化亮/暗令牌；`window_colors(dark, window_active, ...)` 按状态调整（失焦只换选中底色）。
-- `Theme`（`theme.rs`）/`HerdrThemes`（`herdr.rs`）：控件主题与 Herdr 主题，`herdr_themes(light, dark)` 解析内置调色板（`herdr_palettes.json` 编译期嵌入）与用户配置，`HerdrThemes::sync_to` 同步到 gpui-component 控件。
-- `monokai_pro.rs`：Monokai Pro / Light 调色板与选区公式，来源见 `crates/design/herdr-ATTRIBUTION.md` 与 `crates/design/monokai-pro-LICENSE`。
+- `Theme`（`theme.rs`）/`HerdrThemes`（`herdr.rs`）：控件主题与 Herdr 主题，`herdr_themes(light, dark)` 解析内置调色板（上游 `herdr_palettes.json` 与本地 `local_palettes.json`/`local_ansi.json` 编译期嵌入）与用户配置，`HerdrThemes::sync_to` 同步到 gpui-component 控件。
+- `monokai_pro.rs`：Monokai Pro / Light 调色板与选区公式；`local_palettes.json`：Everforest、Flexoki、Ayu 的亮/暗调色板与 ANSI 颜色。来源见 `crates/design/herdr-ATTRIBUTION.md` 与各自许可证。
 - `shape.rs`：`shapes(window)` 按同心圆角派生（`gap = 8`、`panel = max(10, window - gap)`、`row/card` 内缩、`popover = 12`、`menu_item = 8`、`dialog = max(16, panel)`），`window_corner_radius()` 在 macOS 26+ 取 26、更早系统取 10。
 - `agent.rs`/`assets.rs`：`Icon`（59 个 Lucide 图标）与代理品牌 logo（20 个，含亮/暗双版共 40 个文件）经 `rust-embed` 嵌入；`agent_mark` 按核心报告的代理身份选图，未知代理回退 `bot`，普通终端用 `terminal`。
 
@@ -308,4 +308,4 @@ RPC 覆盖：`server.status/stop/restart`（含全新环境重启与 `hc update`
 
 - [hc 线协议](../reference/hc-wire-protocol.md)、[hc OpenRPC](../reference/hc.openrpc.json)、[Herdr API schema](../reference/herdr-api-schema.json)：保存的机器可读参考，不保证等于本机版本。
 - `crates/` 各模块的文档注释是行为的最终说明：`core-client/src/{wire,client,attach,discovery}.rs`、`workspace/src/{snapshot,doc,merge,identity,layout,tree,prefix,toasts}.rs`、`terminal-view/src/{session,element,colors}.rs`。
-- [图标授权](../assets/icons/NOTICE.md)、[Lobe 图标许可证](../assets/licenses/lobe-icons-1.98.0.LICENSE)、[Herdr 配色来源](../crates/design/herdr-ATTRIBUTION.md)、[Monokai Pro 许可证](../crates/design/monokai-pro-LICENSE)。
+- [图标授权](../assets/icons/NOTICE.md)、[Lobe 图标许可证](../assets/licenses/lobe-icons-1.98.0.LICENSE)、[Herdr 配色来源](../crates/design/herdr-ATTRIBUTION.md)、[Monokai Pro 许可证](../crates/design/monokai-pro-LICENSE)、[Everforest](../crates/design/everforest-LICENSE)、[Flexoki](../crates/design/flexoki-LICENSE) 与 [Ayu](../crates/design/ayu-LICENSE) 许可证。

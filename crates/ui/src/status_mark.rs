@@ -24,7 +24,18 @@ pub fn color(state: Option<&ProgramState>, palette: &Palette) -> Color {
     }
 }
 
-pub fn render(state: Option<&ProgramState>, theme: &UiTheme, cx: &App) -> AnyElement {
+/// Only states that need attention keep a mark in lists.
+pub fn shows(state: Option<&ProgramState>) -> bool {
+    matches!(
+        state,
+        Some(ProgramState::Working | ProgramState::Blocked | ProgramState::Error)
+    )
+}
+
+pub fn render(state: Option<&ProgramState>, theme: &UiTheme, cx: &App) -> Option<AnyElement> {
+    if !shows(state) {
+        return None;
+    }
     let tint = color(state, &theme.palette);
     let animate = theme.window_active && !cx.reduce_motion();
     let mark = match state {
@@ -43,55 +54,36 @@ pub fn render(state: Option<&ProgramState>, theme: &UiTheme, cx: &App) -> AnyEle
                     .absolute()
                     .inset_0(),
             )
-            .child(
-                div()
-                    .relative()
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(gpui::Hsla::from(tint)),
-            )
+            .child(Icon::MessageSquare.svg(tint).size(px(11.)).relative())
             .into_any_element(),
-        Some(ProgramState::Blocked) => div()
+        Some(ProgramState::Blocked) => Icon::MessageSquare
+            .svg(tint)
             .size(px(12.))
-            .rounded_full()
-            .bg(gpui::Hsla::from(tint.alpha(0.18)))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(div().size(px(6.)).rounded_full().bg(gpui::Hsla::from(tint)))
             .into_any_element(),
-        Some(ProgramState::Idle) => div()
-            .size(px(7.))
-            .rounded_full()
-            .border(px(1.25))
-            .border_color(tint)
-            .into_any_element(),
-        Some(ProgramState::Done) => div()
-            .size(px(7.))
-            .rounded_full()
-            .bg(gpui::Hsla::from(tint))
-            .into_any_element(),
+        Some(ProgramState::Idle) => Icon::Circle.svg(tint).size(px(11.)).into_any_element(),
+        Some(ProgramState::Done) => Icon::Check.svg(tint).size(px(12.)).into_any_element(),
         Some(ProgramState::Error) => Icon::TriangleAlert
             .svg(tint)
             .size(px(12.))
             .into_any_element(),
-        _ => div()
-            .size(px(3.))
-            .rounded_full()
-            .bg(gpui::Hsla::from(tint))
+        _ => Icon::Circle
+            .svg(tint.alpha(0.55))
+            .size(px(9.))
             .into_any_element(),
     };
-    div()
-        .id("program-state-mark")
-        .role(gpui::Role::Image)
-        .aria_label(label(state).to_owned())
-        .size(px(14.))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(mark)
-        .into_any_element()
+    Some(
+        div()
+            .id("program-state-mark")
+            .role(gpui::Role::Image)
+            .aria_label(label(state).to_owned())
+            .size(px(14.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(mark)
+            .into_any_element(),
+    )
 }
 
 #[cfg(test)]

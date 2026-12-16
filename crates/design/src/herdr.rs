@@ -60,7 +60,7 @@ pub enum HerdrThemeError {
 }
 
 /// The upstream and the locally added built-in themes.
-const HERDR_THEME_NAMES: [&str; 20] = [
+const HERDR_THEME_NAMES: [&str; 26] = [
     "catppuccin",
     "catppuccin-latte",
     "terminal",
@@ -81,6 +81,12 @@ const HERDR_THEME_NAMES: [&str; 20] = [
     "vesper",
     "monokai-pro",
     "monokai-pro-light",
+    "everforest",
+    "everforest-light",
+    "flexoki",
+    "flexoki-light",
+    "ayu",
+    "ayu-light",
 ];
 
 /// The built-in themes, upstream and locally added.
@@ -98,10 +104,25 @@ type Overrides = BTreeMap<&'static str, String>;
 /// Tokens resolved to colors.
 type Tokens = BTreeMap<&'static str, Color>;
 
+/// The locally maintained palettes and their terminal ANSI colors.
+static LOCAL_PALETTES: LazyLock<BTreeMap<&'static str, PaletteTokens>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../local_palettes.json"))
+        .expect("local_palettes.json is valid")
+});
+
+static LOCAL_ANSI: LazyLock<BTreeMap<&'static str, [&'static str; 16]>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../local_ansi.json")).expect("local_ansi.json is valid")
+});
+
 static HERDR_PALETTES: LazyLock<BTreeMap<&'static str, PaletteTokens>> = LazyLock::new(|| {
     let mut palettes: BTreeMap<&'static str, PaletteTokens> =
         serde_json::from_str(include_str!("../herdr_palettes.json"))
             .expect("herdr_palettes.json is valid");
+    palettes.extend(
+        LOCAL_PALETTES
+            .iter()
+            .map(|(name, tokens)| (*name, tokens.clone())),
+    );
     palettes.insert("monokai-pro", MONOKAI_PRO.tokens());
     palettes.insert("monokai-pro-light", MONOKAI_PRO_LIGHT.tokens());
     palettes
@@ -222,6 +243,12 @@ fn canonical_herdr_name(name: &str) -> Option<&'static str> {
         "vesper" => "vesper",
         "monokai-pro" | "monokaipro" => "monokai-pro",
         "monokai-pro-light" | "monokaipro-light" => "monokai-pro-light",
+        "everforest" | "everforest-dark" | "everforest-medium" => "everforest",
+        "everforest-light" => "everforest-light",
+        "flexoki" | "flexoki-dark" => "flexoki",
+        "flexoki-light" => "flexoki-light",
+        "ayu" | "ayu-dark" => "ayu",
+        "ayu-light" => "ayu-light",
         _ => return None,
     })
 }
@@ -238,6 +265,9 @@ fn sibling_herdr_names(name: &str) -> Option<(&'static str, &'static str)> {
         "kanagawa" | "kanagawa-lotus" => ("kanagawa", "kanagawa-lotus"),
         "rose-pine" | "rose-pine-dawn" => ("rose-pine", "rose-pine-dawn"),
         "monokai-pro" | "monokai-pro-light" => ("monokai-pro", "monokai-pro-light"),
+        "everforest" | "everforest-light" => ("everforest", "everforest-light"),
+        "flexoki" | "flexoki-light" => ("flexoki", "flexoki-light"),
+        "ayu" | "ayu-light" => ("ayu", "ayu-light"),
         single => (single, single),
     })
 }
@@ -429,7 +459,7 @@ fn resolve_herdr(
     let ansi = match name {
         "monokai-pro" => Some(MONOKAI_PRO.ansi()),
         "monokai-pro-light" => Some(MONOKAI_PRO_LIGHT.ansi()),
-        _ => None,
+        _ => LOCAL_ANSI.get(name).map(|hexes| (*hexes).map(Color::hex)),
     };
     HerdrTheme {
         theme,
@@ -687,6 +717,29 @@ accent = "#abcdef"
     }
 
     #[test]
+    fn local_restrained_themes_follow_both_slots() {
+        let dir = TempDir::new();
+        for (name, light_bg, dark_bg, light_red, dark_red) in [
+            ("everforest", "#fdf6e3", "#2d353b", "#f85552", "#e67e80"),
+            ("flexoki", "#fffcf0", "#100f0f", "#d14d41", "#af3029"),
+            ("ayu", "#f8f9fa", "#0d1017", "#f07171", "#e6495a"),
+        ] {
+            let path = dir.config(&format!("[theme]\nname = \"{name}\"\nauto_switch = true\n"));
+            let themes = herdr_themes(&path, "herdr").unwrap();
+            assert_eq!(
+                (themes.light.theme.background, themes.dark.theme.background),
+                (Color::hex(light_bg), Color::hex(dark_bg)),
+                "{name}: wrong sibling backgrounds"
+            );
+            assert_eq!(
+                (themes.light.ansi.unwrap()[1], themes.dark.ansi.unwrap()[1]),
+                (Color::hex(light_red), Color::hex(dark_red)),
+                "{name}: ANSI colors did not follow the system slot"
+            );
+        }
+    }
+
+    #[test]
     fn herdr_fallbacks_and_terminal_defaults() {
         let dir = TempDir::new();
         let path = dir.config(
@@ -822,7 +875,14 @@ accent = "#abcdef"
             sorted(HERDR_THEME_NAMES),
             sorted(HERDR_PALETTES.keys().copied())
         );
-        assert_eq!(HERDR_PALETTES.len(), 20);
+        assert_eq!(HERDR_PALETTES.len(), 26);
+        for name in LOCAL_PALETTES.keys() {
+            let ansi = LOCAL_ANSI.get(name);
+            assert!(
+                ansi.is_some_and(|hexes| hexes.iter().all(|hex| Color::parse_hex(hex).is_ok())),
+                "{name}: missing or invalid ANSI palette"
+            );
+        }
     }
 
     #[test]
@@ -1052,6 +1112,12 @@ accent = "#abcdef"
             ("dawn", "rose-pine-dawn"),
             ("monokaipro", "monokai-pro"),
             ("MonokaiPro-Light", "monokai-pro-light"),
+            ("Everforest Dark", "everforest"),
+            ("everforest_medium", "everforest"),
+            ("Flexoki Light", "flexoki-light"),
+            ("flexoki-dark", "flexoki"),
+            ("Ayu Dark", "ayu"),
+            ("ayu_light", "ayu-light"),
         ] {
             assert_eq!(canonical_herdr_name(name), Some(canonical), "{name}");
             let themes = herdr_themes("", name).unwrap();
@@ -1067,6 +1133,8 @@ accent = "#abcdef"
             "dracula-light",
             "vesper-light",
             "nordic",
+            "ayu-mirage",
+            "everforest-hard",
         ] {
             assert_eq!(canonical_herdr_name(name), None, "{name}");
         }
@@ -1093,7 +1161,16 @@ accent = "#abcdef"
         // The upstream palette names, in upstream's order, come before the local additions.
         assert_eq!(
             &herdr_theme_names()[18..],
-            &["monokai-pro", "monokai-pro-light"]
+            &[
+                "monokai-pro",
+                "monokai-pro-light",
+                "everforest",
+                "everforest-light",
+                "flexoki",
+                "flexoki-light",
+                "ayu",
+                "ayu-light",
+            ]
         );
         assert_eq!(HERDR_PALETTES["monokai-pro"]["selection_bg"], "#434144");
         assert_eq!(HERDR_PALETTES["monokai-pro"]["active_row_bg"], "#3a373a");

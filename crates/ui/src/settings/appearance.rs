@@ -237,7 +237,7 @@ pub fn render(
                 .child(heading("Color scheme"))
                 .child(muted(
                     &props.theme,
-                    "Morandi native colors, Monokai Pro, and all 20 built-in Herdr palettes.",
+                    "Morandi native colors and 26 built-in palettes, including Everforest, Flexoki, Ayu, and Monokai Pro.",
                 ))
                 .child(grid),
         )
@@ -250,7 +250,7 @@ mod tests {
     #[test]
     fn all_themes_are_offered_once_and_unknown_names_are_filtered() {
         let names = schemes(&["nord".into(), "unknown".into()]);
-        assert_eq!(names.len(), 22);
+        assert_eq!(names.len(), 28);
         assert_eq!(names.iter().filter(|n| *n == "nord").count(), 1);
         for name in herdr_theme_names() {
             assert!(names.iter().any(|n| n == name));
