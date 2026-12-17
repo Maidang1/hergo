@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2
+
+- Rebuild the Changes view on gpui-component's diff surface with a resizable, fullscreen-capable panel, file list and search navigation.
+- Highlight diff hunks per file language with the configured monospace font.
+- Group sidebar agents into collapsible parent/child families with per-family status counts and a workspace view.
+
 ## 0.1.1
 
 - Add six restrained local themes with light/dark pairs and terminal ANSI palettes: Everforest, Flexoki, and Ayu.
