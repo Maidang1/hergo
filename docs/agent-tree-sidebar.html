@@ -1,0 +1,1002 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Herdr UI · Agent 父子关系侧边栏方案</title>
+<style>
+  :root[data-theme="dark"] {
+    --page: #0c0c0f;
+    --shell: #19191c;
+    --content: #121215;
+    --elevated: #222227;
+    --card: #1d1d21;
+    --grouped: #151518;
+    --inset: rgba(255,255,255,.06);
+    --text: rgba(255,255,255,.90);
+    --secondary: rgba(255,255,255,.63);
+    --tertiary: rgba(255,255,255,.42);
+    --border: rgba(255,255,255,.08);
+    --border-strong: rgba(255,255,255,.15);
+    --rail: rgba(255,255,255,.16);
+    --hover: rgba(255,255,255,.05);
+    --selected: rgba(255,255,255,.09);
+    --kin-bg: rgba(166,186,200,.10);
+    --lineage-bg: rgba(166,186,200,.13);
+    --accent: #A6BAC8;
+    --working: #D9B45B;
+    --blocked: #D18C82;
+    --done: #8FB391;
+    --idle: #8b8b92;
+    --green: #5BD37A;
+    --shadow: 0 18px 50px rgba(0,0,0,.45);
+  }
+  :root[data-theme="light"] {
+    --page: #e9e9ee;
+    --shell: #f7f7f9;
+    --content: #ffffff;
+    --elevated: #ffffff;
+    --card: #fbfbfd;
+    --grouped: #ededf1;
+    --inset: rgba(0,0,0,.045);
+    --text: rgba(0,0,0,.87);
+    --secondary: rgba(0,0,0,.62);
+    --tertiary: rgba(0,0,0,.43);
+    --border: rgba(0,0,0,.08);
+    --border-strong: rgba(0,0,0,.16);
+    --rail: rgba(0,0,0,.15);
+    --hover: rgba(0,0,0,.035);
+    --selected: rgba(0,0,0,.06);
+    --kin-bg: rgba(71,98,118,.09);
+    --lineage-bg: rgba(71,98,118,.10);
+    --accent: #476276;
+    --working: #8a6d2a;
+    --blocked: #a2564b;
+    --done: #4a7854;
+    --idle: #77777e;
+    --green: #2ca24e;
+    --shadow: 0 18px 44px rgba(40,40,60,.16);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--page);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", system-ui, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+  .page {
+    max-width: 1380px;
+    margin: 0 auto;
+    padding: 28px 24px 48px;
+  }
+  header.page-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 16px;
+  }
+  .eyebrow {
+    font-size: 11px;
+    letter-spacing: .13em;
+    text-transform: uppercase;
+    color: var(--accent);
+    font-weight: 600;
+    margin-bottom: 6px;
+  }
+  h1 {
+    font-size: 25px;
+    line-height: 1.2;
+    letter-spacing: -0.02em;
+    margin: 0 0 6px;
+    font-weight: 650;
+  }
+  .sub {
+    margin: 0;
+    color: var(--secondary);
+    font-size: 13px;
+    max-width: 660px;
+  }
+  .theme-btn {
+    flex-shrink: 0;
+    border: 1px solid var(--border-strong);
+    background: var(--card);
+    color: var(--secondary);
+    border-radius: 9px;
+    padding: 7px 11px;
+    font-size: 12px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .theme-btn:hover { color: var(--text); background: var(--elevated); }
+
+  .problem-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 0 0 22px;
+  }
+  .problem-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 10px;
+    border-radius: 9px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    color: var(--secondary);
+    font-size: 11.5px;
+  }
+  .problem-pill b { color: var(--text); font-weight: 600; }
+  .problem-pill i {
+    width: 5px; height: 5px; border-radius: 50%;
+    background: var(--blocked); flex-shrink: 0;
+  }
+
+  .gallery {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 20px;
+    align-items: start;
+  }
+  @media (max-width: 1120px) {
+    .gallery { grid-template-columns: 1fr; }
+    .sidebar { max-width: 340px; }
+  }
+  .concept {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 17px 17px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    min-width: 0;
+  }
+  .concept-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .num {
+    width: 21px; height: 21px;
+    border-radius: 6px;
+    background: var(--inset);
+    color: var(--secondary);
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 700;
+    flex-shrink: 0;
+  }
+  .concept h2 {
+    margin: 0;
+    font-size: 14.5px;
+    font-weight: 620;
+    letter-spacing: -0.01em;
+    flex: 1;
+    min-width: 0;
+  }
+  .badge {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    color: var(--accent);
+    background: var(--lineage-bg);
+    border: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .concept-desc {
+    margin: 0;
+    color: var(--secondary);
+    font-size: 12px;
+    line-height: 1.55;
+    min-height: 54px;
+  }
+  .mock-frame {
+    background: var(--grouped);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 10px;
+    display: flex;
+    justify-content: center;
+  }
+  .notes {
+    margin: 2px 0 0;
+    padding: 0 0 0 16px;
+    color: var(--secondary);
+    font-size: 11.5px;
+    line-height: 1.6;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .notes li::marker { color: var(--tertiary); }
+  .notes b { color: var(--text); font-weight: 600; }
+
+  /* ---------- Sidebar shell ---------- */
+  .sidebar {
+    width: 100%;
+    max-width: 314px;
+    background: var(--shell);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 5px 6px 8px;
+    overflow: hidden;
+    box-shadow: 0 8px 26px rgba(0,0,0,.18);
+    min-height: 440px;
+  }
+  .sb-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 5px 7px 8px;
+    margin-bottom: 2px;
+  }
+  .sb-title {
+    font-size: 12px;
+    font-weight: 650;
+    color: var(--secondary);
+    letter-spacing: .01em;
+  }
+  .sb-meta {
+    font-size: 10.5px;
+    color: var(--tertiary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ---------- Rows ---------- */
+  .row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 30px;
+    padding: 3px 7px 3px 0;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: background .12s ease;
+    outline: none;
+  }
+  .row:hover { background: var(--hover); }
+  .row.selected { background: var(--selected); }
+  .row.kin { background: var(--kin-bg); }
+  .row.kin .lineage { color: var(--text); }
+  .root-row {
+    padding-left: 5px;
+    min-height: 32px;
+    padding-top: 4px;
+    padding-bottom: 4px;
+  }
+  .root-row .row-text { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 1px; }
+  .line1 {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+  }
+  .name {
+    font-size: 13px;
+    font-weight: 520;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .child-row .name { font-size: 12.5px; flex-shrink: 0; }
+  .msg {
+    font-size: 11px;
+    color: var(--secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    line-height: 1.35;
+  }
+  .task {
+    font-size: 11px;
+    color: var(--secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    flex: 1;
+  }
+  .ws-tag {
+    font-size: 10px;
+    color: var(--tertiary);
+    background: var(--inset);
+    border-radius: 4px;
+    padding: 1px 5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 98px;
+    flex-shrink: 1;
+  }
+  .count-pill {
+    font-size: 10px;
+    min-width: 17px;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    color: var(--secondary);
+    background: var(--inset);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .meta {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+    color: var(--tertiary);
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .chev {
+    width: 15px;
+    height: 16px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    background: transparent;
+    color: var(--tertiary);
+    padding: 0;
+    cursor: pointer;
+    border-radius: 4px;
+  }
+  .chev:hover { color: var(--text); background: var(--inset); }
+  .chev svg { width: 11px; height: 11px; transition: transform .15s ease; }
+  .chev.collapsed svg { transform: rotate(-90deg); }
+  .chev.hidden { visibility: hidden; pointer-events: none; }
+  .mark-ico {
+    width: 16px; height: 16px;
+    flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .mark { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .mark.spin { animation: spin 3.2s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .mark.spin { animation: none; } }
+  .idle-ring {
+    width: 5px; height: 5px;
+    border-radius: 50%;
+    border: 1.2px solid var(--idle);
+    opacity: .55;
+    display: inline-block;
+  }
+
+  /* ---------- Tree rails ---------- */
+  .children-wrap.collapsed { display: none; }
+  .root-node { padding: 1px 0 5px; }
+  .root-node + .root-node {
+    border-top: 1px solid var(--border);
+    padding-top: 6px;
+    margin-top: 1px;
+  }
+  .ws-label {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 4px 3px 20px;
+    font-size: 10.5px;
+    color: var(--tertiary);
+    letter-spacing: .02em;
+  }
+  .ws-label svg { opacity: .8; flex-shrink: 0; }
+  .tree-group { position: relative; padding-left: 20px; margin-top: 1px; }
+  .tree-group > .node { position: relative; }
+  .tree-group > .node::before {
+    content: "";
+    position: absolute;
+    left: -11px;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: var(--rail);
+  }
+  .tree-group > .node:last-child::before {
+    bottom: auto;
+    height: 15px;
+  }
+  .tree-group > .node > .row::before {
+    content: "";
+    position: absolute;
+    left: -11px;
+    top: 7px;
+    width: 11px;
+    height: 8px;
+    border-left: 1px solid var(--rail);
+    border-bottom: 1px solid var(--rail);
+    border-bottom-left-radius: 7px;
+    pointer-events: none;
+  }
+  .tree-group > .node > .row { padding-left: 0; padding-right: 7px; }
+
+  /* ---------- Rollup ---------- */
+  .rollup {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 5px;
+    border-radius: 6px;
+    background: var(--inset);
+    flex-shrink: 0;
+  }
+  .rollup .dot { width: 5px; height: 5px; border-radius: 50%; display: inline-block; }
+  .rollup-count {
+    font-size: 10px;
+    color: var(--secondary);
+    margin-left: 1px;
+    font-variant-numeric: tabular-nums;
+  }
+  .dot.working { background: var(--working); }
+  .dot.blocked { background: var(--blocked); }
+  .dot.done { background: var(--done); }
+  .dot.idle { background: var(--idle); }
+  .dot.error { background: var(--blocked); }
+
+  /* ---------- Variant B: family cards ---------- */
+  .family-list { display: flex; flex-direction: column; gap: 7px; }
+  .family-card {
+    border: 1px solid var(--border);
+    background: var(--card);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .family-card.has-selected { border-color: var(--border-strong); }
+  .family-head { border-radius: 8px; }
+  .family-head .row-text { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 1px; }
+  .family-body {
+    border-top: 1px solid var(--border);
+    background: var(--inset);
+    padding: 3px 4px 6px 3px;
+  }
+  .family-summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 5px 6px 4px 24px;
+  }
+  .sum-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10px;
+    color: var(--secondary);
+    background: var(--inset);
+    border-radius: 999px;
+    padding: 1.5px 6px;
+    line-height: 1.4;
+  }
+  .family-body .ws-label { padding-left: 24px; }
+  .family-body .tree-group { padding-left: 24px; }
+  .family-body .tree-group > .node > .row { padding-right: 4px; }
+  .standalone-root { margin-bottom: 5px; }
+
+  /* ---------- Variant C: flat + lineage ---------- */
+  .ws-group { padding-bottom: 4px; }
+  .ws-group + .ws-group { margin-top: 4px; border-top: 1px solid var(--border); padding-top: 4px; }
+  .ws-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 7px 3px;
+  }
+  .ws-name {
+    font-size: 11.5px;
+    font-weight: 620;
+    color: var(--tertiary);
+    letter-spacing: .01em;
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ws-meta {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+    font-size: 10.5px;
+    color: var(--tertiary);
+    opacity: .85;
+    font-variant-numeric: tabular-nums;
+  }
+  .ws-under { color: var(--accent); }
+  .row.flat { padding: 4px 7px 4px 5px; align-items: center; }
+  .row.flat .row-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .row.flat .subline {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    font-size: 10.5px;
+    color: var(--secondary);
+    line-height: 1.4;
+  }
+  .lineage {
+    color: var(--accent);
+    background: var(--lineage-bg);
+    border-radius: 4px;
+    padding: 0 4px;
+    font-size: 10px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex-shrink: 1;
+    max-width: 130px;
+    cursor: pointer;
+  }
+  .lineage:hover { text-decoration: underline; }
+  .depth-1 { margin-left: 9px; }
+  .depth-2 { margin-left: 18px; }
+  .depth-3 { margin-left: 27px; }
+  .flat-children-hint {
+    font-size: 9.5px;
+    color: var(--tertiary);
+    opacity: .85;
+  }
+
+  footer.page-foot {
+    margin-top: 22px;
+    color: var(--tertiary);
+    font-size: 11px;
+  }
+  footer.page-foot code {
+    font-family: "SF Mono", Menlo, Consolas, monospace;
+    font-size: 10.5px;
+    background: var(--inset);
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="page-head">
+    <div>
+      <div class="eyebrow">Herdr UI · Sidebar concept</div>
+      <h1>让 Agent 父子关系一眼可见</h1>
+      <p class="sub">同一个 300px 侧边栏，三种改法。每个示意都可以点击折叠箭头与行；悬停 C 方案里的行可以看到跨工作区的亲缘高亮。</p>
+    </div>
+    <button class="theme-btn" id="themeToggle">☀ 浅色</button>
+  </header>
+
+  <section class="problem-strip" aria-label="当前问题">
+    <span class="problem-pill"><i></i><span>按 <b>workspace</b> 分组，父子链被切断</span></span>
+    <span class="problem-pill"><i></i><span>层级只靠 <b>12px 缩进 + 左边框</b>，几乎看不见</span></span>
+    <span class="problem-pill"><i></i><span>子行没有任务副标题，<b>同名 traecli</b> 无法区分</span></span>
+    <span class="problem-pill"><i></i><span>父节点没有<b>折叠</b>与子状态汇总</span></span>
+  </section>
+
+  <main class="gallery">
+    <article class="concept">
+      <div class="concept-head">
+        <span class="num">A</span>
+        <h2>树形家谱 + 折叠汇总</h2>
+        <span class="badge">推荐</span>
+      </div>
+      <p class="concept-desc">树是主结构，workspace 降级为标签与子分组标签。子代理始终缩进在父节点下方，即使它运行在另一个 workspace。</p>
+      <div class="mock-frame"><div class="sidebar" id="sb-tree"></div></div>
+      <ul class="notes">
+        <li><b>连接线</b>清楚标出层级；父节点可折叠。</li>
+        <li>折叠后显示<b>子孙数量 + 状态小点</b>，不展开也能看到异常。</li>
+        <li>子行补充任务标题，同名 agent 可区分。</li>
+        <li>跨 workspace 的子组有独立小标签，不丢失工作区上下文。</li>
+      </ul>
+    </article>
+
+    <article class="concept">
+      <div class="concept-head">
+        <span class="num">B</span>
+        <h2>家族卡片 + 状态汇总</h2>
+      </div>
+      <p class="concept-desc">每个带子代理的根代理是一张卡片：卡头是父节点，卡身是子孙列表，并汇总整族状态，适合子代理很多的场景。</p>
+      <div class="mock-frame"><div class="sidebar" id="sb-family"></div></div>
+      <ul class="notes">
+        <li>卡头汇总 <b>3 working · 1 blocked · 3 idle</b>，一眼扫到全貌。</li>
+        <li>家族边界更明确，折叠整张卡片。</li>
+        <li>占更多纵向空间，适合作为可选密度/视图。</li>
+      </ul>
+    </article>
+
+    <article class="concept">
+      <div class="concept-head">
+        <span class="num">C</span>
+        <h2>保留分组 + 血缘标签</h2>
+      </div>
+      <p class="concept-desc">改动最小：继续按 workspace 分组，但子行显示 <b>↳ 祖先路径</b>，父行显示子孙数，跨区关系与悬停联动都能看见。</p>
+      <div class="mock-frame"><div class="sidebar" id="sb-flat"></div></div>
+      <ul class="notes">
+        <li>子行显示 <b>↳ prime-agent › traecli</b> 血缘，点击跳回父节点。</li>
+        <li>分组标题标注来源（例如 <b>↳ prime-agent</b>）。</li>
+        <li>悬停任一行，高亮整条亲缘链（包含跨工作区的节点）。</li>
+        <li>不改排序逻辑，适合快速落地。</li>
+      </ul>
+    </article>
+  </main>
+
+  <footer class="page-foot">
+    Static prototype · 数据为示意 · 对应真实数据中的 <code>Terminal.parent</code> / <code>AgentProjection.depth</code>
+  </footer>
+</div>
+
+<script>
+const DATA = [
+  { id: 't1', name: 'traecli', icon: 'robot', ws: 'fornax_workspace', status: 'idle', time: '54m', msg: 'waiting for next turn', children: [] },
+  { id: 't2', name: 'prime-agent', icon: 'prime', ws: 'fornax_workspace', status: 'working', time: '4h', msg: 'orchestrating 8 workers', children: [
+    { id: 't3', name: 'traecli', icon: 'robot', ws: 'fornax-cli', status: 'working', time: '4m', msg: 'search repository' },
+    { id: 't4', name: 'traecli', icon: 'robot', ws: 'fornax-cli', status: 'working', time: '17m', msg: 'patch sidebar', children: [
+      { id: 't9', name: 'traecli', icon: 'robot', ws: 'fornax-cli', status: 'blocked', time: '6m', msg: 'needs approval' }
+    ]},
+    { id: 't5', name: 'traecli', icon: 'robot', ws: 'fornax-cli', status: 'idle', time: '3m', msg: 'summarize findings' },
+    { id: 't6', name: 'traecli', icon: 'robot', ws: 'fornax-cli', status: 'done', time: '3h', msg: 'run tests' },
+    { id: 't7', name: 'traecli', icon: 'robot', ws: 'fornax-cli', status: 'working', time: '50s', msg: 'review diff' },
+    { id: 't8', name: 'traecli', icon: 'robot', ws: 'fornax-cli', status: 'idle', time: '53s', msg: 'inspect logs' },
+    { id: 't10', name: 'traecli', icon: 'robot', ws: 'fornax-cli', status: 'working', time: '3m', msg: 'update changelog' }
+  ]},
+  { id: 't20', name: 'prime-agent', icon: 'prime', ws: 'zig-agent', status: 'working', time: '2h', msg: 'plan migration', children: [
+    { id: 't21', name: 'traecli', icon: 'robot', ws: 'zig-agent', status: 'working', time: '12m', msg: 'port layout' },
+    { id: 't22', name: 'traecli', icon: 'robot', ws: 'zig-agent', status: 'idle', time: '1h', msg: 'waiting for review' }
+  ]}
+];
+
+/* ---------- flattened index ---------- */
+const NODE = {};
+const FLAT = [];
+(function walk(list, ancestors, root, depth) {
+  for (const n of list) {
+    NODE[n.id] = { node: n, parent: ancestors.length ? ancestors[ancestors.length - 1] : null, ancestors: ancestors.slice(), root, depth };
+    FLAT.push({ node: n, ancestors: ancestors.slice(), root, depth });
+    if (n.children && n.children.length) walk(n.children, [...ancestors, n.id], root, depth + 1);
+  }
+})(DATA, [], null, 0);
+
+function descendants(node) {
+  const out = [];
+  (function rec(n) {
+    for (const c of n.children || []) { out.push(c); rec(c); }
+  })(node);
+  return out;
+}
+function descCount(node) { return descendants(node).length; }
+function ancestorPath(id) {
+  return NODE[id].ancestors.map(a => NODE[a].node.name).join(' › ');
+}
+function collectCounts(node) {
+  const counts = { working: 0, blocked: 0, done: 0, idle: 0, error: 0 };
+  for (const d of descendants(node)) {
+    if (counts[d.status] !== undefined) counts[d.status]++;
+  }
+  return counts;
+}
+
+/* ---------- icons ---------- */
+const CHEV = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.3 6.2 8 9.8l3.7-3.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const FOLDER = `<svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path d="M2 4.5c0-.6.4-1 1-1h3l1.3 1.4H13c.6 0 1 .4 1 1v5.6c0 .6-.4 1-1 1H3c-.6 0-1-.4-1-1V4.5Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>`;
+
+function agentIcon(kind) {
+  if (kind === 'prime') {
+    return `<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 1.4c.5 3.4 2.6 5.6 6.5 6.6-3.9 1-6 3.2-6.5 6.6C7.5 11.2 5.4 9 1.5 8 5.4 7 7.5 4.8 8 1.4Z" fill="var(--secondary)"/></svg>`;
+  }
+  return `<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><rect x="1.8" y="3.7" width="12.4" height="9.4" rx="2.3" fill="none" stroke="var(--green)" stroke-width="1.5"/><circle cx="5.7" cy="8.4" r="1.05" fill="var(--green)"/><circle cx="10.3" cy="8.4" r="1.05" fill="var(--green)"/></svg>`;
+}
+
+function statusMark(status) {
+  if (status === 'working') {
+    const rays = [];
+    for (let i = 0; i < 8; i++) {
+      const a = (Math.PI * 2 * i) / 8;
+      const x1 = 8 + Math.cos(a) * 3.3, y1 = 8 + Math.sin(a) * 3.3;
+      const x2 = 8 + Math.cos(a) * 6.1, y2 = 8 + Math.sin(a) * 6.1;
+      rays.push(`<line x1="${x1.toFixed(2)}" y1="${y1.toFixed(2)}" x2="${x2.toFixed(2)}" y2="${y2.toFixed(2)}"/>`);
+    }
+    return `<span class="mark spin" style="color:var(--working)"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><g stroke="currentColor" stroke-width="1.55" stroke-linecap="round">${rays.join('')}</g></svg></span>`;
+  }
+  if (status === 'blocked' || status === 'error') {
+    const color = 'var(--blocked)';
+    return `<span class="mark" style="color:${color}"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><circle cx="8" cy="8" r="5.1" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 5.3v3.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="10.7" r=".75" fill="currentColor"/></svg></span>`;
+  }
+  if (status === 'done') {
+    return `<span class="mark" style="color:var(--done)"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M3.8 8.4 6.5 11l5.7-6.1" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`;
+  }
+  return `<i class="mark idle-ring" title="idle"></i>`;
+}
+
+function rollupHtml(node) {
+  const counts = collectCounts(node);
+  const order = ['blocked', 'working', 'done', 'idle'];
+  const dots = order
+    .filter(s => counts[s] > 0)
+    .map(s => `<i class="dot ${s}" title="${counts[s]} ${s}"></i>`)
+    .join('');
+  return `<span class="rollup">${dots}<span class="rollup-count">${descCount(node)}</span></span>`;
+}
+
+/* ---------- variants ---------- */
+let selectedId = 't7';
+const collapsed = { A: new Set(), B: new Set() };
+
+function renderTree(node, depth, parentWs, key) {
+  const isCol = collapsed[key].has(node.id);
+  const hasKids = !!(node.children && node.children.length);
+  const sel = selectedId === node.id;
+  const kidsHtml = hasKids ? `
+    <div class="children-wrap ${isCol ? 'collapsed' : ''}">
+      ${renderChildren(node, parentWs, key)}
+    </div>` : '';
+  if (depth === 0) {
+    const rollup = isCol ? rollupHtml(node) : (hasKids ? `<span class="count-pill" title="${descCount(node)} descendants">${descCount(node)}</span>` : '');
+    return `
+      <div class="node root-node" data-node="${node.id}">
+        <div class="row root-row ${sel ? 'selected' : ''}" data-id="${node.id}">
+          <button class="chev ${isCol ? 'collapsed' : ''} ${hasKids ? '' : 'hidden'}" data-chev="${node.id}" aria-label="toggle">${CHEV}</button>
+          <span class="mark-ico">${agentIcon(node.icon)}</span>
+          <div class="row-text">
+            <div class="line1">
+              <span class="name">${node.name}</span>
+              ${rollup}
+              <span class="ws-tag" title="${node.ws}">${node.ws}</span>
+            </div>
+            ${node.msg ? `<div class="msg">${node.msg}</div>` : ''}
+          </div>
+          <div class="meta">${statusMark(node.status)}<span>${node.time}</span></div>
+        </div>
+        ${kidsHtml}
+      </div>`;
+  }
+  return `
+    <div class="node" data-node="${node.id}">
+      <div class="row child-row ${sel ? 'selected' : ''}" data-id="${node.id}">
+        <button class="chev ${isCol ? 'collapsed' : ''} ${hasKids ? '' : 'hidden'}" data-chev="${node.id}" aria-label="toggle">${CHEV}</button>
+        <span class="mark-ico">${agentIcon(node.icon)}</span>
+        <span class="name">${node.name}</span>
+        <span class="task">${node.msg || ''}</span>
+        <div class="meta">${statusMark(node.status)}<span>${node.time}</span></div>
+      </div>
+      ${kidsHtml}
+    </div>`;
+}
+
+function renderChildren(node, parentWs, key) {
+  const groups = [];
+  for (const child of node.children || []) {
+    const ws = child.ws;
+    if (!groups.length || groups[groups.length - 1].ws !== ws) groups.push({ ws, items: [child] });
+    else groups[groups.length - 1].items.push(child);
+  }
+  return groups.map(g => {
+    const count = g.items.reduce((acc, c) => acc + 1 + descCount(c), 0);
+    const label = g.ws !== parentWs
+      ? `<div class="ws-label">${FOLDER}<span>${g.ws}</span><span>· ${count}</span></div>`
+      : '';
+    return `${label}<div class="tree-group">${g.items.map(c => renderTree(c, 1, g.ws, key)).join('')}</div>`;
+  }).join('');
+}
+
+function renderA() {
+  const el = document.getElementById('sb-tree');
+  const all = FLAT.length;
+  el.innerHTML = `
+    <div class="sb-header"><span class="sb-title">Agents</span><span class="sb-meta">${all} live · by family</span></div>
+    ${DATA.map(r => renderTree(r, 0, r.ws, 'A')).join('')}
+  `;
+}
+
+function renderFamilyChildren(node, parentWs, key) {
+  const groups = [];
+  for (const child of node.children || []) {
+    const ws = child.ws;
+    if (!groups.length || groups[groups.length - 1].ws !== ws) groups.push({ ws, items: [child] });
+    else groups[groups.length - 1].items.push(child);
+  }
+  return groups.map(g => {
+    const count = g.items.reduce((acc, c) => acc + 1 + descCount(c), 0);
+    const label = g.ws !== parentWs
+      ? `<div class="ws-label">${FOLDER}<span>${g.ws}</span><span>· ${count}</span></div>`
+      : '';
+    return `${label}<div class="tree-group">${g.items.map(c => renderTree(c, 1, g.ws, key)).join('')}</div>`;
+  }).join('');
+}
+
+function summaryChips(node) {
+  const counts = collectCounts(node);
+  const labels = { working: 'working', blocked: 'blocked', done: 'done', idle: 'idle' };
+  return ['working', 'blocked', 'done', 'idle']
+    .filter(s => counts[s] > 0)
+    .map(s => `<span class="sum-chip"><i class="dot ${s}"></i>${counts[s]} ${labels[s]}</span>`)
+    .join('');
+}
+
+function renderB() {
+  const el = document.getElementById('sb-family');
+  const cards = DATA.map(root => {
+    const hasKids = !!(root.children && root.children.length);
+    const isCol = collapsed.B.has(root.id);
+    const sel = selectedId === root.id;
+    if (!hasKids) {
+      return `
+        <div class="row root-row standalone-root ${sel ? 'selected' : ''}" data-id="${root.id}">
+          <button class="chev hidden">${CHEV}</button>
+          <span class="mark-ico">${agentIcon(root.icon)}</span>
+          <div class="row-text">
+            <div class="line1"><span class="name">${root.name}</span><span class="ws-tag">${root.ws}</span></div>
+            ${root.msg ? `<div class="msg">${root.msg}</div>` : ''}
+          </div>
+          <div class="meta">${statusMark(root.status)}<span>${root.time}</span></div>
+        </div>`;
+    }
+    const rollup = isCol ? rollupHtml(root) : `<span class="count-pill" title="${descCount(root)} descendants">${descCount(root)}</span>`;
+    const body = `
+      <div class="family-body ${isCol ? 'hidden' : ''}" style="${isCol ? 'display:none' : ''}">
+        <div class="family-summary">${summaryChips(root)}</div>
+        ${renderFamilyChildren(root, root.ws, 'B')}
+      </div>`;
+    return `
+      <div class="family-card ${selectedId === root.id ? 'has-selected' : ''}" data-root="${root.id}">
+        <div class="row root-row family-head ${sel ? 'selected' : ''}" data-id="${root.id}">
+          <button class="chev ${isCol ? 'collapsed' : ''}" data-chev="${root.id}" aria-label="toggle">${CHEV}</button>
+          <span class="mark-ico">${agentIcon(root.icon)}</span>
+          <div class="row-text">
+            <div class="line1">
+              <span class="name">${root.name}</span>
+              ${rollup}
+              <span class="ws-tag">${root.ws}</span>
+            </div>
+            ${root.msg ? `<div class="msg">${root.msg}</div>` : ''}
+          </div>
+          <div class="meta">${statusMark(root.status)}<span>${root.time}</span></div>
+        </div>
+        ${body}
+      </div>`;
+  }).join('');
+  el.innerHTML = `
+    <div class="sb-header"><span class="sb-title">Agents</span><span class="sb-meta">${FLAT.length} live · family cards</span></div>
+    <div class="family-list">${cards}</div>
+  `;
+}
+
+function buildFlat() {
+  const order = [];
+  const byWs = new Map();
+  for (const entry of FLAT) {
+    const ws = entry.node.ws;
+    if (!byWs.has(ws)) { byWs.set(ws, []); order.push(ws); }
+    byWs.get(ws).push(entry);
+  }
+  return order.map(ws => ({ ws, items: byWs.get(ws) }));
+}
+
+function renderC() {
+  const el = document.getElementById('sb-flat');
+  const groups = buildFlat();
+  const html = groups.map(group => {
+    const rootsInGroup = new Set(group.items.map(i => (i.root ? i.root.id : i.node.id)));
+    const itemRoots = new Set(group.items.map(i => i.root ? i.root.id : i.node.id));
+    let external = null;
+    if (itemRoots.size === 1) {
+      const rid = [...itemRoots][0];
+      if (!group.items.some(i => i.node.id === rid)) external = NODE[rid].node.name;
+    }
+    const rows = group.items.map(({ node, ancestors, root, depth }) => {
+      const sel = selectedId === node.id;
+      const hasKids = !!(node.children && node.children.length);
+      const parentId = ancestors.length ? ancestors[ancestors.length - 1] : null;
+      const path = ancestorPath(node.id);
+      const lineage = depth > 0
+        ? `<span class="lineage" data-parent="${parentId}" title="${path}">↳ ${path}</span>`
+        : '';
+      const sub = [lineage, node.msg ? `<span class="msg">${node.msg}</span>` : ''].join('');
+      const depthClass = depth > 0 ? ` depth-${Math.min(depth, 3)}` : '';
+      return `
+        <div class="row flat${depthClass} ${sel ? 'selected' : ''}" data-id="${node.id}" data-ancestors="${ancestors.join(',')}">
+          <span class="mark-ico">${agentIcon(node.icon)}</span>
+          <div class="row-text">
+            <div class="line1">
+              <span class="name">${node.name}</span>
+              ${hasKids ? `<span class="count-pill" title="${descCount(node)} descendants">↳ ${descCount(node)}</span>` : ''}
+            </div>
+            ${sub ? `<div class="subline">${sub}</div>` : ''}
+          </div>
+          <div class="meta">${statusMark(node.status)}<span>${node.time}</span></div>
+        </div>`;
+    }).join('');
+    return `
+      <div class="ws-group">
+        <div class="ws-head">
+          <span class="ws-name">${group.ws}</span>
+          <span class="ws-meta">${group.items.length}${external ? `<span class="ws-under">· ↳ ${external}</span>` : ''}</span>
+        </div>
+        ${rows}
+      </div>`;
+  }).join('');
+  el.innerHTML = `
+    <div class="sb-header"><span class="sb-title">Agents</span><span class="sb-meta">${FLAT.length} live · grouped</span></div>
+    ${html}
+  `;
+}
+
+function renderAll() {
+  renderA();
+  renderB();
+  renderC();
+}
+
+/* ---------- events ---------- */
+function wireSidebar(containerId, key) {
+  const container = document.getElementById(containerId);
+  container.addEventListener('click', (e) => {
+    const lineage = e.target.closest('.lineage[data-parent]');
+    if (lineage) {
+      e.stopPropagation();
+      selectedId = lineage.dataset.parent;
+      renderAll();
+      return;
+    }
+    const chev = e.target.closest('.chev[data-chev]');
+    if (chev) {
+      e.stopPropagation();
+      const id = chev.dataset.chev;
+      const set = collapsed[key];
+      if (set.has(id)) set.delete(id); else set.add(id);
+      if (key === 'A') renderA();
+      else if (key === 'B') renderB();
+      return;
+    }
+    const row = e.target.closest('.row[data-id]');
+    if (row) {
+      selectedId = row.dataset.id;
+      renderAll();
+    }
+  });
+}
+
+wireSidebar('sb-tree', 'A');
+wireSidebar('sb-family', 'B');
+wireSidebar('sb-flat', 'C');
+
+/* hover kin highlight for variant C */
+const flatEl = document.getElementById('sb-flat');
+function clearKin() {
+  flatEl.querySelectorAll('.row.kin').forEach(r => r.classList.remove('kin'));
+}
+flatEl.addEventListener('mouseover', (e) => {
+  const row = e.target.closest('.row[data-id]');
+  if (!row) return;
+  const id = row.dataset.id;
+  const info = NODE[id];
+  if (!info) return;
+  const kin = new Set(info.ancestors);
+  for (const d of descendants(info.node)) kin.add(d.id);
+  clearKin();
+  flatEl.querySelectorAll('.row[data-id]').forEach(r => {
+    if (kin.has(r.dataset.id)) r.classList.add('kin');
+  });
+});
+flatEl.addEventListener('mouseleave', clearKin);
+
+/* theme toggle */
+const themeBtn = document.getElementById('themeToggle');
+themeBtn.addEventListener('click', () => {
+  const root = document.documentElement;
+  const next = root.dataset.theme === 'dark' ? 'light' : 'dark';
+  root.dataset.theme = next;
+  themeBtn.textContent = next === 'dark' ? '☀ 浅色' : '☾ 深色';
+});
+
+renderAll();
+</script>
+</body>
+</html>

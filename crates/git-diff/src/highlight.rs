@@ -57,6 +57,63 @@ pub async fn highlight(
     .await
     .map_err(|_| Error::Worker)?
 }
+/// Highlights one text in a syntax named by `language`, returning spans whose
+/// ranges are byte offsets into `text`. Used by diff viewers that ask for
+/// syntax per hunk.
+pub fn highlight_ranges(language: &str, text: &str, theme: HighlightTheme) -> Vec<HighlightSpan> {
+    if text.len() > MAX_TEXT {
+        return Vec::new();
+    }
+    static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
+    static THEMES: OnceLock<ThemeSet> = OnceLock::new();
+    let syntaxes = SYNTAXES.get_or_init(SyntaxSet::load_defaults_newlines);
+    let themes = THEMES.get_or_init(ThemeSet::load_defaults);
+    let syntax = syntaxes
+        .find_syntax_by_token(language)
+        .unwrap_or_else(|| syntaxes.find_syntax_plain_text());
+    let name = match theme {
+        HighlightTheme::Light => "InspiredGitHub",
+        HighlightTheme::Dark => "base16-ocean.dark",
+    };
+    let Some(theme) = themes.themes.get(name) else {
+        return Vec::new();
+    };
+    let mut highlighter = HighlightLines::new(syntax, theme);
+    let mut spans = Vec::new();
+    let start = Instant::now();
+    let mut line_start = 0usize;
+    for line in text.split_inclusive('\n') {
+        if line.len() > MAX_HIGHLIGHT_LINE || start.elapsed() > HIGHLIGHT_BUDGET {
+            break;
+        }
+        let Ok(regions) = highlighter.highlight_line(line, syntaxes) else {
+            break;
+        };
+        let visible = line.strip_suffix('\n').unwrap_or(line).len();
+        let mut offset = 0;
+        for (style, token) in regions {
+            let end = (offset + token.len()).min(visible);
+            if offset < end {
+                spans.push(HighlightSpan {
+                    range: line_start + offset..line_start + end,
+                    foreground: [
+                        style.foreground.r,
+                        style.foreground.g,
+                        style.foreground.b,
+                        style.foreground.a,
+                    ],
+                    bold: style.font_style.contains(FontStyle::BOLD),
+                    italic: style.font_style.contains(FontStyle::ITALIC),
+                    underline: style.font_style.contains(FontStyle::UNDERLINE),
+                });
+            }
+            offset += token.len();
+        }
+        line_start += line.len();
+    }
+    spans
+}
+
 /// Synchronous worker-thread entry point. The async entry point is [`highlight`].
 pub fn highlight_text(
     path: &str,

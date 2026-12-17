@@ -20,11 +20,10 @@ use herdr_core_client::{
 };
 use herdr_design::{HerdrThemes, herdr_themes, shapes, window_colors};
 use herdr_git_diff::{
-    Changes, Commit, Diff, File as DiffFile, HighlightTheme, HighlightedDiff, Layout as DiffLayout,
-    Request, Search, SearchCase, SearchOptions, SearchResults, build_diff, highlight,
-    list as git_list, list_commit as git_list_commit, list_commit_with as git_list_commit_with,
-    list_with as git_list_with, log as git_log, log_with as git_log_with, read as git_read,
-    read_with as git_read_with,
+    Changes, Commit, Diff, File as DiffFile, Layout as DiffLayout, Request, Search, SearchCase,
+    SearchOptions, SearchResults, build_diff, list as git_list, list_commit as git_list_commit,
+    list_commit_with as git_list_commit_with, list_with as git_list_with, log as git_log,
+    log_with as git_log_with, read as git_read, read_with as git_read_with,
 };
 use herdr_prefs::{LayoutTemplate, Settings, Store as PrefsStore};
 use herdr_sidebar_info::{
@@ -168,6 +167,8 @@ pub struct MainWindow {
 
     sidebar_open: bool,
     sidebar_width: f32,
+    changes_width: f32,
+    changes_fullscreen: bool,
     details_open: bool,
     changes_open: bool,
     reminders_open: bool,
@@ -184,11 +185,11 @@ pub struct MainWindow {
     settings_status: Option<String>,
 
     agent_filter: AgentFilter,
-    agents_grouped: bool,
     sidebar_filter_open: bool,
     sidebar_filter_query: String,
     sidebar_menu_open: bool,
     tab_menu_open: bool,
+    collapsed_agents: BTreeSet<String>,
     collapsed_machines: BTreeSet<String>,
     unread_panes: Vec<String>,
     selected_agent: Option<String>,
@@ -217,7 +218,7 @@ pub struct MainWindow {
     changes_file: Option<String>,
     changes_layout: DiffLayout,
     changes_diff: Option<Arc<Diff>>,
-    changes_highlighted: Option<Arc<HighlightedDiff>>,
+    changes_diff_loading: bool,
     changes_query: String,
     changes_search: Option<Arc<SearchResults>>,
     changes_generation: u64,
@@ -256,6 +257,7 @@ impl MainWindow {
         );
         let (themes, theme) = resolve_themes(&settings, system_dark, window.is_window_active());
         themes.sync_to(cx);
+        sync_component_mono_font(&settings, cx);
 
         let socket_path = resolve_socket_path(&config.target)
             .map(|p| p.display().to_string())
@@ -340,6 +342,8 @@ impl MainWindow {
             status_tracker: StatusTransitionTracker::default(),
             sidebar_open: true,
             sidebar_width: 248.0,
+            changes_width: crate::changes::DEFAULT_WIDTH,
+            changes_fullscreen: false,
             details_open: false,
             changes_open: false,
             reminders_open: false,
@@ -355,11 +359,11 @@ impl MainWindow {
             settings_busy: false,
             settings_status: None,
             agent_filter,
-            agents_grouped: true,
             sidebar_filter_open: false,
             sidebar_filter_query: String::new(),
             sidebar_menu_open: false,
             tab_menu_open: false,
+            collapsed_agents: BTreeSet::new(),
             collapsed_machines: BTreeSet::new(),
             unread_panes: Vec::new(),
             selected_agent: None,
@@ -385,7 +389,7 @@ impl MainWindow {
             changes_file: None,
             changes_layout: DiffLayout::Unified,
             changes_diff: None,
-            changes_highlighted: None,
+            changes_diff_loading: false,
             changes_query: String::new(),
             changes_search: None,
             changes_generation: 0,
@@ -1375,6 +1379,7 @@ impl MainWindow {
         let (themes, ui_theme) =
             resolve_themes(&self.settings, system_dark, window.is_window_active());
         themes.sync_to(cx);
+        sync_component_mono_font(&self.settings, cx);
         let term_colors = TerminalColors::from_herdr(if ui_theme.is_dark {
             &themes.dark
         } else {
@@ -1648,7 +1653,7 @@ impl MainWindow {
                         win.changes_commits = Arc::new(commits);
                         win.changes_file = next_file.clone();
                         win.changes_diff = None;
-                        win.changes_highlighted = None;
+                        win.changes_diff_loading = false;
                         win.changes_search = None;
                         if let Some(path) = next_file {
                             win.load_diff_for_file(path, cx);
@@ -1657,9 +1662,11 @@ impl MainWindow {
                     Ok((Err(err), commits)) => {
                         win.changes_commits = Arc::new(commits);
                         win.changes_error = Some(err.to_string());
+                        win.changes_diff_loading = false;
                     }
                     Err(err) => {
                         win.changes_error = Some(err.to_string());
+                        win.changes_diff_loading = false;
                     }
                 }
                 cx.notify();
@@ -1681,6 +1688,10 @@ impl MainWindow {
             None
         };
         self.changes_file = Some(path.clone());
+        self.changes_diff = None;
+        self.changes_search = None;
+        self.changes_diff_loading = true;
+        self.changes_generation += 1;
         let file = self
             .changes_data
             .files
@@ -1694,11 +1705,6 @@ impl MainWindow {
         let base = self.changes_data.base.clone();
         let commit = self.changes_commit.clone().unwrap_or_default();
         let generation = self.changes_generation;
-        let hl_theme = if self.theme.is_dark {
-            HighlightTheme::Dark
-        } else {
-            HighlightTheme::Light
-        };
         let query = self.changes_query.clone();
         let rt = self.tokio.clone();
         cx.spawn(async move |this, cx| {
@@ -1714,22 +1720,21 @@ impl MainWindow {
                         Some(backend) => git_read_with(backend, &req).await?,
                         None => git_read(&req).await?,
                     };
-                    let hl = highlight(&path, text.clone(), hl_theme).await?;
                     let diff = build_diff(text).await?;
-                    Ok::<_, herdr_git_diff::Error>((diff, hl))
+                    Ok::<_, herdr_git_diff::Error>(diff)
                 })
                 .await;
             let _ = this.update(cx, |win, cx| {
                 if win.changes_generation != generation {
                     return;
                 }
-                if let Ok(Ok((diff, hl))) = res {
+                win.changes_diff_loading = false;
+                if let Ok(Ok(diff)) = res {
                     win.changes_search =
                         run_diff_search(&diff, win.changes_layout, &query).map(Arc::new);
                     win.changes_diff = Some(Arc::new(diff));
-                    win.changes_highlighted = Some(Arc::new(hl));
-                    cx.notify();
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -2748,6 +2753,9 @@ impl MainWindow {
             UiAction::SetSidebarWidth(w) => {
                 self.sidebar_width = crate::sidebar::clamp_width(w);
             }
+            UiAction::SetChangesWidth(w) => {
+                self.changes_width = crate::changes::clamp_width(w);
+            }
             UiAction::ToggleSidebar => {
                 self.sidebar_open = !self.sidebar_open;
             }
@@ -2760,8 +2768,10 @@ impl MainWindow {
             UiAction::SetSidebarFilter(query) => {
                 self.sidebar_filter_query = query;
             }
-            UiAction::ToggleAgentsGrouped => {
-                self.agents_grouped = !self.agents_grouped;
+            UiAction::ToggleAgentCollapsed(address) => {
+                if !self.collapsed_agents.remove(&address) {
+                    self.collapsed_agents.insert(address);
+                }
             }
             UiAction::CycleAgentFilter => {
                 self.agent_filter = match self.agent_filter {
@@ -2842,6 +2852,13 @@ impl MainWindow {
                 self.changes_open = !self.changes_open;
                 if self.changes_open {
                     self.refresh_changes(cx);
+                } else {
+                    self.changes_fullscreen = false;
+                }
+            }
+            UiAction::ToggleChangesFullscreen => {
+                if self.changes_open {
+                    self.changes_fullscreen = !self.changes_fullscreen;
                 }
             }
             UiAction::ToggleReminders => {
@@ -2982,6 +2999,7 @@ impl MainWindow {
             }
             UiAction::CloseChanges => {
                 self.changes_open = false;
+                self.changes_fullscreen = false;
                 self.focus_active_terminal(window, cx);
             }
             UiAction::RefreshDetails => {
@@ -5963,10 +5981,10 @@ impl Render for MainWindow {
             open: self.sidebar_open && !self.zen_mode,
             projection: self.projection.clone(),
             agent_filter: self.agent_filter,
-            agents_grouped: self.agents_grouped,
             filter_open: self.sidebar_filter_open,
             filter_query: self.sidebar_filter_query.clone(),
             sidebar_menu_open: self.sidebar_menu_open,
+            collapsed_agents: self.collapsed_agents.clone(),
             collapsed_machines: self.collapsed_machines.clone(),
             sidebar_info: self.sidebar_entries.clone(),
             machines: self.machines.clone(),
@@ -6013,10 +6031,14 @@ impl Render for MainWindow {
                 .map(str::to_owned),
         };
         let changes_open = self.changes_open && !self.zen_mode;
+        let changes_fullscreen = changes_open && self.changes_fullscreen;
         let changes_props = if changes_open {
             ChangesProps {
                 theme: self.theme.clone(),
                 open: true,
+                fullscreen: changes_fullscreen,
+                width: self.changes_width,
+                font_family: self.settings.font_family.clone(),
                 repo_machine: self.changes_machine.clone(),
                 repo_dir: self.changes_repo.clone(),
                 loading: self.changes_loading,
@@ -6027,7 +6049,8 @@ impl Render for MainWindow {
                 selected_file: self.changes_file.clone(),
                 layout: self.changes_layout,
                 diff: self.changes_diff.clone(),
-                highlighted: self.changes_highlighted.clone(),
+                diff_loading: self.changes_diff_loading,
+                generation: self.changes_generation,
                 search_query: self.changes_query.clone(),
                 search_results: self.changes_search.clone(),
             }
@@ -6035,6 +6058,9 @@ impl Render for MainWindow {
             ChangesProps {
                 theme: self.theme.clone(),
                 open: false,
+                fullscreen: false,
+                width: self.changes_width,
+                font_family: self.settings.font_family.clone(),
                 repo_machine: None,
                 repo_dir: None,
                 loading: false,
@@ -6045,14 +6071,15 @@ impl Render for MainWindow {
                 selected_file: None,
                 layout: self.changes_layout,
                 diff: None,
-                highlighted: None,
+                diff_loading: false,
+                generation: self.changes_generation,
                 search_query: String::new(),
                 search_results: None,
             }
         };
         let details_props = DetailsProps {
             theme: self.theme.clone(),
-            open: self.details_open && !self.zen_mode,
+            open: self.details_open && !self.zen_mode && !changes_fullscreen,
             snapshot: self.snapshot.clone(),
             active_space_id: self.projection.active_space_id.clone(),
             focused_pane: active_space.as_ref().and_then(|s| s.focused_pane.clone()),
@@ -6067,13 +6094,13 @@ impl Render for MainWindow {
         };
         let reminders_props = RemindersProps {
             theme: self.theme.clone(),
-            open: self.reminders_open && !self.zen_mode,
+            open: self.reminders_open && !self.zen_mode && !changes_fullscreen,
             items: self.reminders.clone(),
             watchers: self.watchers.list(),
         };
         let shortcuts_props = ShortcutPanelProps {
             theme: self.theme.clone(),
-            open: self.shortcuts_open,
+            open: self.shortcuts_open && !changes_fullscreen,
             prefix: self.prefix.bindings.prefix.clone(),
             filter: self.shortcuts_filter.clone(),
             filtering: self.shortcuts_filtering,
@@ -6384,32 +6411,43 @@ impl Render for MainWindow {
             }))
             .on_action(cx.listener(|win, _: &OpenPlainWindow, _, cx| (win.hooks.on_open_plain)(cx)))
             .on_action(cx.listener(|win, _: &Quit, _, cx| (win.hooks.on_quit)(cx)))
-            .child(crate::sidebar::render(&sidebar_props, &sink, window, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .relative()
-                    .bg(p.content.to_hsla())
-                    .child(crate::tabbar::render(&tabbar_props, &sink, window, cx))
-                    .when_some(
-                        crate::chrome::connection_banner(&self.connection, &self.theme, &sink),
-                        |d, banner| d.child(banner),
-                    )
+            .when(!changes_fullscreen, |root| {
+                root.child(crate::sidebar::render(&sidebar_props, &sink, window, cx))
                     .child(
                         div()
                             .flex_1()
+                            .h_full()
+                            .min_w_0()
                             .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
                             .relative()
-                            .child(canvas_tracker)
-                            .child(crate::panes::render(&pane_grid_props, &sink, window, cx)),
-                    ),
-            )
+                            .bg(p.content.to_hsla())
+                            .child(crate::tabbar::render(&tabbar_props, &sink, window, cx))
+                            .when_some(
+                                crate::chrome::connection_banner(
+                                    &self.connection,
+                                    &self.theme,
+                                    &sink,
+                                ),
+                                |d, banner| d.child(banner),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .relative()
+                                    .child(canvas_tracker)
+                                    .child(crate::panes::render(
+                                        &pane_grid_props,
+                                        &sink,
+                                        window,
+                                        cx,
+                                    )),
+                            ),
+                    )
+            })
             .child(crate::changes::render(&changes_props, &sink, window, cx))
             .child(crate::details::render(&details_props, &sink, window, cx))
             .child(crate::reminders::render(
@@ -6716,6 +6754,15 @@ fn run_diff_search(diff: &Diff, layout: DiffLayout, query: &str) -> Option<Searc
         DiffLayout::Unified => search.unified(&diff.unified),
         DiffLayout::Split => search.split(&diff.split),
     })
+}
+
+fn sync_component_mono_font(settings: &Settings, cx: &mut App) {
+    let family = crate::changes::mono_family(&settings.font_family);
+    let size = px(settings.font_size);
+    gpui_component::Theme::update(cx, |theme| {
+        theme.mono_font_family = family;
+        theme.mono_font_size = size;
+    });
 }
 
 fn resolve_themes(settings: &Settings, system_dark: bool, active: bool) -> (HerdrThemes, UiTheme) {

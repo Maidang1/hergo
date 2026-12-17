@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gpui::{App, Entity, Window, actions};
 use herdr_core_client::{CoreConfig, HolderInfo, LoginSession, TemplateInfo};
 use herdr_design::{Palette, Shape};
-use herdr_git_diff::{Changes, Commit, Diff, HighlightedDiff, Layout as DiffLayout, SearchResults};
+use herdr_git_diff::{Changes, Commit, Diff, Layout as DiffLayout, SearchResults};
 use herdr_prefs::{LayoutTemplate, Settings};
 use herdr_sidebar_info::Entry as SidebarInfoEntry;
 use herdr_terminal_view::TerminalView;
@@ -369,15 +369,17 @@ pub enum UiAction {
 
     // Sidebar & Agents
     SetSidebarWidth(f32),
+    SetChangesWidth(f32),
+    ToggleChangesFullscreen,
     ToggleSidebar,
     SetSidebarFilter(String),
     ToggleSidebarFilter,
-    ToggleAgentsGrouped,
     CycleAgentFilter,
     ToggleSidebarMenu,
     ToggleTabMenu,
     SetAgentFilter(AgentFilter),
     SelectAgent(String),
+    ToggleAgentCollapsed(String),
     ToggleMachineCollapsed(String),
 
     // Chrome / Overlays / Panels
@@ -765,10 +767,10 @@ pub struct SidebarProps {
     pub open: bool,
     pub projection: Arc<AppProjection>,
     pub agent_filter: AgentFilter,
-    pub agents_grouped: bool,
     pub filter_open: bool,
     pub filter_query: String,
     pub sidebar_menu_open: bool,
+    pub collapsed_agents: BTreeSet<String>,
     pub collapsed_machines: BTreeSet<String>,
     pub sidebar_info: Arc<BTreeMap<String, SidebarInfoEntry>>,
     pub machines: Vec<MachineInfo>,
@@ -887,6 +889,9 @@ pub struct ShortcutPanelProps {
 pub struct ChangesProps {
     pub theme: UiTheme,
     pub open: bool,
+    pub fullscreen: bool,
+    pub width: f32,
+    pub font_family: String,
     pub repo_machine: Option<String>,
     pub repo_dir: Option<String>,
     pub loading: bool,
@@ -897,7 +902,8 @@ pub struct ChangesProps {
     pub selected_file: Option<String>,
     pub layout: DiffLayout,
     pub diff: Option<Arc<Diff>>,
-    pub highlighted: Option<Arc<HighlightedDiff>>,
+    pub diff_loading: bool,
+    pub generation: u64,
     pub search_query: String,
     pub search_results: Option<Arc<SearchResults>>,
 }

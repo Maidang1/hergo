@@ -1,7 +1,7 @@
 //! Original Hergo frameless macOS sidebar rendered directly over `p.shell`.
 use std::{
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     rc::Rc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -9,7 +9,6 @@ use std::{
 use gpui::{
     AnimationExt as _, AnyElement, App, Context, CursorStyle, FontWeight, Render, SharedString,
     SpringAnimation, Transformation, Window, WindowControlArea, div, prelude::*, px, radians,
-    relative,
 };
 use herdr_design::{Color, Icon, MENU_PADDING, Palette, agent_mark};
 use herdr_sidebar_info::Entry;
@@ -358,55 +357,415 @@ fn format_elapsed(status_ms: Option<u64>, now_ms: u64) -> Option<String> {
     }
 }
 
-fn agent_row(
+fn agent_workspace(agent: &AgentProjection) -> &str {
+    agent
+        .space_name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("Unassigned")
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct FamilyCounts {
+    working: usize,
+    blocked: usize,
+    error: usize,
+    done: usize,
+    idle: usize,
+    other: usize,
+}
+
+impl FamilyCounts {
+    fn record(&mut self, state: Option<&ProgramState>) {
+        match state {
+            Some(ProgramState::Working) => self.working += 1,
+            Some(ProgramState::Blocked) => self.blocked += 1,
+            Some(ProgramState::Error) => self.error += 1,
+            Some(ProgramState::Done) => self.done += 1,
+            Some(ProgramState::Idle) => self.idle += 1,
+            _ => self.other += 1,
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.working += other.working;
+        self.blocked += other.blocked;
+        self.error += other.error;
+        self.done += other.done;
+        self.idle += other.idle;
+        self.other += other.other;
+    }
+
+    fn total(&self) -> usize {
+        self.working + self.blocked + self.error + self.done + self.idle + self.other
+    }
+
+    fn entries(&self, p: &Palette) -> Vec<(usize, &'static str, Color)> {
+        [
+            (self.working, "working", p.working),
+            (self.blocked, "blocked", p.warning),
+            (self.error, "error", p.danger),
+            (self.done, "done", p.success),
+            (self.idle, "idle", p.idle),
+            (self.other, "other", p.tertiary),
+        ]
+        .into_iter()
+        .filter(|(count, _, _)| *count > 0)
+        .collect()
+    }
+}
+
+struct FamilyNode<'a> {
+    agent: &'a AgentProjection,
+    children: Vec<FamilyNode<'a>>,
+    descendant_count: usize,
+    counts: FamilyCounts,
+}
+
+fn build_family_forest<'a>(agents: &[&'a AgentProjection]) -> Vec<FamilyNode<'a>> {
+    if agents.is_empty() {
+        return Vec::new();
+    }
+    let known: BTreeSet<String> = agents.iter().map(|a| a.address.clone()).collect();
+    let mut children_by_parent: BTreeMap<String, Vec<&'a AgentProjection>> = BTreeMap::new();
+    let mut roots = Vec::new();
+    for agent in agents {
+        let parent = agent
+            .parent
+            .as_deref()
+            .filter(|parent| *parent != agent.address && known.contains(*parent));
+        if let Some(parent) = parent {
+            children_by_parent
+                .entry(parent.to_owned())
+                .or_default()
+                .push(*agent);
+        } else {
+            roots.push(*agent);
+        }
+    }
+
+    fn build<'a>(
+        agent: &'a AgentProjection,
+        children_by_parent: &BTreeMap<String, Vec<&'a AgentProjection>>,
+        visited: &mut BTreeSet<String>,
+    ) -> Option<FamilyNode<'a>> {
+        if !visited.insert(agent.address.clone()) {
+            return None;
+        }
+        let mut children = Vec::new();
+        if let Some(list) = children_by_parent.get(&agent.address) {
+            for child in list {
+                if let Some(node) = build(child, children_by_parent, visited) {
+                    children.push(node);
+                }
+            }
+        }
+        let mut counts = FamilyCounts::default();
+        let mut descendant_count = 0;
+        for child in &children {
+            descendant_count += 1 + child.descendant_count;
+            counts.merge(child.counts);
+            counts.record(child.agent.program_state.as_ref());
+        }
+        Some(FamilyNode {
+            agent,
+            children,
+            descendant_count,
+            counts,
+        })
+    }
+
+    let mut visited = BTreeSet::new();
+    let mut forest = Vec::with_capacity(roots.len());
+    for root in roots {
+        if let Some(node) = build(root, &children_by_parent, &mut visited) {
+            forest.push(node);
+        }
+    }
+    // Cycles or parent-filtered-out agents can leave entries unreachable from roots.
+    for agent in agents {
+        if let Some(node) = build(agent, &children_by_parent, &mut visited) {
+            forest.push(node);
+        }
+    }
+    forest
+}
+
+fn family_contains(node: &FamilyNode<'_>, address: &str) -> bool {
+    node.agent.address == address
+        || node
+            .children
+            .iter()
+            .any(|child| family_contains(child, address))
+}
+
+fn family_chevron(
+    address: &str,
+    has_children: bool,
+    collapsed: bool,
+    props: &SidebarProps,
+    sink: &UiCommandSink,
+) -> AnyElement {
+    let p = props.theme.palette;
+    if !has_children {
+        return div()
+            .w(px(15.))
+            .h(px(16.))
+            .flex_shrink_0()
+            .into_any_element();
+    }
+    let collapse_sink = sink.clone();
+    let collapse_address = address.to_owned();
+    div()
+        .id(format!("sidebar-agent-toggle-{address}"))
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(15.))
+        .h(px(16.))
+        .flex_shrink_0()
+        .rounded(px(4.))
+        .cursor_pointer()
+        .hover(move |d| d.bg(gpui::Hsla::from(p.hover)))
+        .role(gpui::Role::Button)
+        .aria_label(
+            if collapsed {
+                "Expand agent family"
+            } else {
+                "Collapse agent family"
+            }
+            .to_owned(),
+        )
+        .child(if collapsed {
+            Icon::ChevronRight.svg(p.tertiary).size(px(11.))
+        } else {
+            Icon::ChevronDown.svg(p.tertiary).size(px(11.))
+        })
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            emit(
+                &collapse_sink,
+                UiAction::ToggleAgentCollapsed(collapse_address.clone()),
+                window,
+                cx,
+            );
+        })
+        .into_any_element()
+}
+
+fn family_count_pill(node: &FamilyNode<'_>, p: &Palette) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .min_w(px(17.))
+        .h(px(15.))
+        .px(px(4.))
+        .rounded(px(5.))
+        .bg(gpui::Hsla::from(p.inset))
+        .text_size(px(10.))
+        .text_color(p.secondary)
+        .child(node.descendant_count.to_string())
+        .into_any_element()
+}
+
+fn family_rollup(node: &FamilyNode<'_>, p: &Palette) -> AnyElement {
+    let mut pill = div()
+        .flex()
+        .items_center()
+        .gap(px(3.))
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(6.))
+        .bg(gpui::Hsla::from(p.inset))
+        .flex_shrink_0();
+    for (_, _, color) in node.counts.entries(p) {
+        pill = pill.child(
+            div()
+                .size(px(5.))
+                .rounded_full()
+                .bg(gpui::Hsla::from(color)),
+        );
+    }
+    pill.child(
+        div()
+            .text_size(px(10.))
+            .text_color(p.secondary)
+            .child(node.descendant_count.to_string()),
+    )
+    .into_any_element()
+}
+
+fn summary_chips(counts: &FamilyCounts, p: &Palette) -> AnyElement {
+    let mut row = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(4.))
+        .pl(px(24.))
+        .pr(px(6.))
+        .pt(px(5.))
+        .pb(px(4.));
+    for (count, label, color) in counts.entries(p) {
+        row = row.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .px(px(6.))
+                .py(px(1.5))
+                .rounded_full()
+                .bg(gpui::Hsla::from(p.hover))
+                .child(
+                    div()
+                        .size(px(5.))
+                        .rounded_full()
+                        .bg(gpui::Hsla::from(color)),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(p.secondary)
+                        .child(format!("{count} {label}")),
+                ),
+        );
+    }
+    row.into_any_element()
+}
+
+fn agent_row_meta(
     agent: &AgentProjection,
-    grouped: bool,
-    now_ms: u64,
+    elapsed: Option<String>,
+    theme: &crate::state::UiTheme,
+    cx: &App,
+) -> AnyElement {
+    let p = theme.palette;
+    let mut meta = div().flex().items_center().gap(px(5.)).flex_shrink_0();
+    if let Some(mark) = status_mark::render(agent.program_state.as_ref(), theme, cx) {
+        meta = meta.child(mark);
+    }
+    if agent.first_message_error.is_some() {
+        meta = meta.child(
+            div()
+                .size(px(5.))
+                .rounded_full()
+                .bg(gpui::Hsla::from(p.danger)),
+        );
+    }
+    if agent.unread {
+        meta = meta.child(
+            div()
+                .size(px(5.))
+                .rounded_full()
+                .bg(gpui::Hsla::from(p.warning)),
+        );
+    }
+    if let Some(elapsed) = elapsed {
+        meta = meta.child(
+            div()
+                .text_size(px(10.5))
+                .text_color(p.tertiary)
+                .child(elapsed),
+        );
+    }
+    meta.into_any_element()
+}
+
+fn family_root_row(
+    node: &FamilyNode<'_>,
     props: &SidebarProps,
     sink: &UiCommandSink,
     cx: &App,
+    now_ms: u64,
+    collapsed: bool,
 ) -> AnyElement {
     let p = props.theme.palette;
+    let agent = node.agent;
     let selected = props.selected_agent.as_deref() == Some(agent.address.as_str());
     let fill = if props.theme.window_active {
         p.row_selected
     } else {
         p.selected
     };
-    let click_sink = sink.clone();
-    let menu_sink = sink.clone();
-    let address = agent.address.clone();
-    let menu_address = address.clone();
-    let status_text = status_mark::label(agent.program_state.as_ref()).to_owned();
-    let indent = (agent.depth.min(4) as f32) * 12.0;
     let elapsed = format_elapsed(agent.status_ms, now_ms);
-    let subline = if !agent.status_msg.trim().is_empty() {
-        agent.status_msg.clone()
-    } else if !grouped {
-        agent
-            .space_name
-            .clone()
-            .unwrap_or_else(|| "Unassigned".into())
-    } else {
-        String::new()
-    };
+    let status_text = status_mark::label(agent.program_state.as_ref()).to_owned();
     let aria_label = format!(
         "{} · {}\n{}\n{}",
         agent.title, status_text, agent.cwd, agent.status_msg
     );
+    let has_children = !node.children.is_empty();
+    let ws = agent_workspace(agent).to_owned();
+    let msg = agent.status_msg.trim().to_owned();
+
+    let mut line1 = div().flex().items_center().gap(px(5.)).min_w_0().child(
+        div()
+            .flex_shrink_1()
+            .min_w_0()
+            .truncate()
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(p.text)
+            .child(agent.agent_name.clone()),
+    );
+    if has_children {
+        line1 = line1.child(if collapsed {
+            family_rollup(node, &p)
+        } else {
+            family_count_pill(node, &p)
+        });
+    }
+    let mut line2 = div().flex().items_center().gap(px(4.)).min_w_0().child(
+        div()
+            .min_w_0()
+            .truncate()
+            .text_size(px(11.))
+            .text_color(p.tertiary)
+            .child(ws),
+    );
+    if !msg.is_empty() {
+        line2 = line2
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.))
+                    .text_color(p.tertiary)
+                    .child("·"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(p.secondary)
+                    .child(msg),
+            );
+    }
+    let row_text = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .gap(px(1.))
+        .child(line1)
+        .child(line2);
+
+    let click_sink = sink.clone();
+    let menu_sink = sink.clone();
+    let address = agent.address.clone();
+    let menu_address = address.clone();
     div()
         .id(format!("sidebar-agent-{}", agent.address))
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(7.))
         .w_full()
         .min_w_0()
-        .pl(px(if grouped { 18. } else { 8. } + indent))
+        .pl(px(6.))
         .pr(px(8.))
-        .py(px(3.))
-        .min_h(px(28.))
-        .when(agent.depth > 0, |d| d.border_l_1().border_color(p.border))
-        .rounded(px(props.theme.shape.row))
+        .py(px(4.))
+        .min_h(px(32.))
+        .rounded(px(7.))
         .cursor_pointer()
         .focusable()
         .when(selected, |d| d.bg(gpui::Hsla::from(fill)))
@@ -415,108 +774,18 @@ fn agent_row(
         .role(gpui::Role::Button)
         .aria_label(aria_label)
         .aria_selected(selected)
+        .child(family_chevron(
+            &agent.address,
+            has_children,
+            collapsed,
+            props,
+            sink,
+        ))
         .when_some(agent_mark(&agent.agent_name), |d, mark| {
             d.child(mark.into_element(props.theme.is_dark, px(15.), p.secondary))
         })
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(13.))
-                                .child(agent.agent_name.clone()),
-                        )
-                        .when(agent.keep, |d| {
-                            d.child(div().text_size(px(10.)).text_color(p.accent).child("keep"))
-                        }),
-                )
-                .when(!subline.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(p.secondary)
-                            .child(subline),
-                    )
-                })
-                .when_some(agent.progress, |d, pct| {
-                    let clamped = pct.min(100);
-                    d.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .mt(px(2.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .h(px(3.))
-                                    .rounded_full()
-                                    .bg(gpui::Hsla::from(p.border))
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(relative(f32::from(clamped) / 100.0))
-                                            .rounded_full()
-                                            .bg(gpui::Hsla::from(p.accent)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(p.tertiary)
-                                    .child(format!("{clamped}%")),
-                            ),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .flex_shrink_0()
-                .when_some(
-                    status_mark::render(agent.program_state.as_ref(), &props.theme, cx),
-                    |d, mark| d.child(mark),
-                )
-                .when(agent.first_message_error.is_some(), |d| {
-                    d.child(
-                        div()
-                            .size(px(5.))
-                            .rounded_full()
-                            .bg(gpui::Hsla::from(p.danger)),
-                    )
-                })
-                .when(agent.unread, |d| {
-                    d.child(
-                        div()
-                            .size(px(5.))
-                            .rounded_full()
-                            .bg(gpui::Hsla::from(p.warning)),
-                    )
-                })
-                .when_some(elapsed, |d, elapsed| {
-                    d.child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(p.tertiary)
-                            .child(elapsed),
-                    )
-                }),
-        )
+        .child(row_text)
+        .child(agent_row_meta(agent, elapsed, &props.theme, cx))
         .on_click(move |_, window, cx| {
             emit(
                 &click_sink,
@@ -539,6 +808,265 @@ fn agent_row(
             );
         })
         .into_any_element()
+}
+
+fn family_child_row(
+    node: &FamilyNode<'_>,
+    props: &SidebarProps,
+    sink: &UiCommandSink,
+    cx: &App,
+    now_ms: u64,
+    rail: Color,
+) -> AnyElement {
+    let p = props.theme.palette;
+    let agent = node.agent;
+    let selected = props.selected_agent.as_deref() == Some(agent.address.as_str());
+    let fill = if props.theme.window_active {
+        p.row_selected
+    } else {
+        p.selected
+    };
+    let elapsed = format_elapsed(agent.status_ms, now_ms);
+    let status_text = status_mark::label(agent.program_state.as_ref()).to_owned();
+    let aria_label = format!(
+        "{} · {}\n{}\n{}",
+        agent.title, status_text, agent.cwd, agent.status_msg
+    );
+    let has_children = !node.children.is_empty();
+    let collapsed = props.collapsed_agents.contains(&agent.address);
+    let click_sink = sink.clone();
+    let menu_sink = sink.clone();
+    let address = agent.address.clone();
+    let menu_address = address.clone();
+
+    div()
+        .id(format!("sidebar-agent-{}", agent.address))
+        .relative()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .w_full()
+        .min_w_0()
+        .pr(px(4.))
+        .py(px(3.))
+        .min_h(px(28.))
+        .rounded(px(7.))
+        .cursor_pointer()
+        .focusable()
+        .when(selected, |d| d.bg(gpui::Hsla::from(fill)))
+        .hover(move |d| d.bg(gpui::Hsla::from(if selected { fill } else { p.hover })))
+        .focus_visible(move |d| d.border_2().border_color(p.focus))
+        .role(gpui::Role::Button)
+        .aria_label(aria_label)
+        .aria_selected(selected)
+        .child(
+            div()
+                .absolute()
+                .left(px(-11.))
+                .top(px(7.))
+                .w(px(11.))
+                .h(px(8.))
+                .border_l_1()
+                .border_b_1()
+                .border_color(gpui::Hsla::from(rail))
+                .rounded_bl(px(7.)),
+        )
+        .child(family_chevron(
+            &agent.address,
+            has_children,
+            collapsed,
+            props,
+            sink,
+        ))
+        .when_some(agent_mark(&agent.agent_name), |d, mark| {
+            d.child(mark.into_element(props.theme.is_dark, px(15.), p.secondary))
+        })
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text)
+                .child(agent.agent_name.clone()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(11.))
+                .text_color(p.secondary)
+                .child(agent.status_msg.clone()),
+        )
+        .child(agent_row_meta(agent, elapsed, &props.theme, cx))
+        .on_click(move |_, window, cx| {
+            emit(
+                &click_sink,
+                UiAction::SelectAgent(address.clone()),
+                window,
+                cx,
+            )
+        })
+        .on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
+            cx.stop_propagation();
+            emit(
+                &menu_sink,
+                UiAction::OpenPaneContextMenu {
+                    pane_id: menu_address.clone(),
+                    x: event.position.x.into(),
+                    y: event.position.y.into(),
+                },
+                window,
+                cx,
+            );
+        })
+        .into_any_element()
+}
+
+fn family_child_node(
+    node: &FamilyNode<'_>,
+    is_last: bool,
+    props: &SidebarProps,
+    sink: &UiCommandSink,
+    cx: &App,
+    now_ms: u64,
+    rail: Color,
+) -> AnyElement {
+    let collapsed = props.collapsed_agents.contains(&node.agent.address);
+    let has_children = !node.children.is_empty();
+    let mut element = div()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .child(
+            div()
+                .absolute()
+                .left(px(-11.))
+                .top_0()
+                .w(px(1.))
+                .bg(gpui::Hsla::from(rail))
+                .when(is_last, |d| d.h(px(15.)))
+                .when(!is_last, |d| d.bottom_0()),
+        )
+        .child(family_child_row(node, props, sink, cx, now_ms, rail));
+    if has_children && !collapsed {
+        element = element.child(family_children(node, props, sink, cx, now_ms));
+    }
+    element.into_any_element()
+}
+
+fn family_children(
+    node: &FamilyNode<'_>,
+    props: &SidebarProps,
+    sink: &UiCommandSink,
+    cx: &App,
+    now_ms: u64,
+) -> AnyElement {
+    let p = props.theme.palette;
+    let rail = p.tertiary.alpha(0.28);
+    let parent_ws = agent_workspace(node.agent);
+    let mut groups: Vec<(&str, Vec<&FamilyNode<'_>>)> = Vec::new();
+    for child in &node.children {
+        let ws = agent_workspace(child.agent);
+        if let Some((_, items)) = groups.iter_mut().find(|(existing, _)| *existing == ws) {
+            items.push(child);
+        } else {
+            groups.push((ws, vec![child]));
+        }
+    }
+    let mut container = div().flex().flex_col().w_full().min_w_0();
+    for (ws, items) in groups {
+        if ws != parent_ws {
+            let count: usize = items.iter().map(|child| 1 + child.descendant_count).sum();
+            container = container.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .pl(px(24.))
+                    .pr(px(6.))
+                    .pt(px(4.))
+                    .pb(px(2.))
+                    .child(Icon::Folder.svg(p.tertiary).size(px(11.)))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(p.tertiary)
+                            .child(ws.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(p.tertiary.alpha(0.75))
+                            .child(format!("· {count}")),
+                    ),
+            );
+        }
+        let mut group = div().relative().w_full().min_w_0().pl(px(24.)).pt(px(1.));
+        let total = items.len();
+        for (idx, child) in items.into_iter().enumerate() {
+            group = group.child(family_child_node(
+                child,
+                idx + 1 == total,
+                props,
+                sink,
+                cx,
+                now_ms,
+                rail,
+            ));
+        }
+        container = container.child(group);
+    }
+    container.into_any_element()
+}
+
+fn family_card(
+    node: &FamilyNode<'_>,
+    props: &SidebarProps,
+    sink: &UiCommandSink,
+    cx: &App,
+    now_ms: u64,
+) -> AnyElement {
+    let p = props.theme.palette;
+    let collapsed = props.collapsed_agents.contains(&node.agent.address);
+    let selected_in_family = props
+        .selected_agent
+        .as_deref()
+        .is_some_and(|address| family_contains(node, address));
+    let border = if selected_in_family {
+        p.control_border.alpha(0.5)
+    } else {
+        p.border
+    };
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .border_1()
+        .border_color(border)
+        .rounded(px(10.))
+        .overflow_hidden()
+        .child(family_root_row(node, props, sink, cx, now_ms, collapsed));
+    if !collapsed && !node.children.is_empty() {
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .border_t_1()
+            .border_color(p.border)
+            .bg(gpui::Hsla::from(p.inset))
+            .pb(px(6.));
+        if node.counts.total() > 0 {
+            body = body.child(summary_chips(&node.counts, &p));
+        } else {
+            body = body.child(div().h(px(5.)));
+        }
+        body = body.child(family_children(node, props, sink, cx, now_ms));
+        card = card.child(body);
+    }
+    card.into_any_element()
 }
 
 fn finished_terminal_row(
@@ -1078,53 +1606,17 @@ pub fn render(
                 .text_color(p.tertiary)
                 .child("No agents"),
         );
-    } else if props.agents_grouped {
-        let mut by_space: Vec<(String, Vec<&AgentProjection>)> = Vec::new();
-        for agent in &live_agents {
-            let ws_name = agent
-                .space_name
-                .clone()
-                .unwrap_or_else(|| "Unassigned".into());
-            if let Some((_, rows)) = by_space.iter_mut().find(|(n, _)| n == &ws_name) {
-                rows.push(agent);
-            } else {
-                by_space.push((ws_name, vec![agent]));
-            }
-        }
-        for (ws_name, rows) in by_space {
-            agent_list = agent_list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(26.))
-                    .px(px(8.))
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(p.tertiary)
-                            .child(ws_name),
-                    )
-                    .when(rows.len() > 1, |d| {
-                        d.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(p.tertiary.alpha(0.75))
-                                .child(rows.len().to_string()),
-                        )
-                    }),
-            );
-            for row in rows {
-                agent_list = agent_list.child(agent_row(row, true, now_ms, props, sink, cx));
-            }
-        }
     } else {
-        for row in &live_agents {
-            agent_list = agent_list.child(agent_row(row, false, now_ms, props, sink, cx));
+        let forest = build_family_forest(&live_agents);
+        let mut families = div().flex().flex_col().w_full().min_w_0().gap(px(6.));
+        for node in &forest {
+            if node.children.is_empty() {
+                families = families.child(family_root_row(node, props, sink, cx, now_ms, false));
+            } else {
+                families = families.child(family_card(node, props, sink, cx, now_ms));
+            }
         }
+        agent_list = agent_list.child(families);
     }
 
     let total_finished = props.finished_terminals.len() as u64 + props.hidden_finished;
@@ -1229,7 +1721,6 @@ pub fn render(
     let settings_sink = sink.clone();
     let attention_sink = sink.clone();
     let filter_cycle_sink = sink.clone();
-    let grouped_sink = sink.clone();
 
     let footer = if let Some(update_label) = sidebar_update_pill_label(&props.app_update.status) {
         let update_sink = sink.clone();
@@ -1542,29 +2033,6 @@ pub fn render(
                                 .child(agent_filter_label(props.agent_filter))
                                 .on_click(move |_, window, cx| {
                                     emit(&filter_cycle_sink, UiAction::CycleAgentFilter, window, cx)
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("sidebar-agent-sort-toggle")
-                                .flex()
-                                .items_center()
-                                .gap(px(2.))
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .hover(move |d| d.bg(gpui::Hsla::from(p.hover)))
-                                .text_size(px(11.))
-                                .text_color(p.tertiary)
-                                .child(if props.agents_grouped {
-                                    "Grouped"
-                                } else {
-                                    "Priority"
-                                })
-                                .child(Icon::ChevronDown.svg(p.tertiary).size(px(11.)))
-                                .on_click(move |_, window, cx| {
-                                    emit(&grouped_sink, UiAction::ToggleAgentsGrouped, window, cx)
                                 }),
                         ),
                 )
@@ -1951,5 +2419,88 @@ mod tests {
             }),
             Some("Restart to update".into())
         );
+    }
+
+    fn projection_agent(
+        address: &str,
+        parent: Option<&str>,
+        state: Option<ProgramState>,
+    ) -> AgentProjection {
+        AgentProjection {
+            address: address.into(),
+            space_id: Some("space".into()),
+            space_name: Some("workspace".into()),
+            machine: None,
+            parent: parent.map(str::to_owned),
+            depth: 0,
+            children_count: 0,
+            title: address.into(),
+            agent_name: "traecli".into(),
+            program_state: state,
+            status_kind: None,
+            status_msg: String::new(),
+            progress: None,
+            turn: 0,
+            status_ms: None,
+            first_message_error: None,
+            keep: false,
+            labels: BTreeMap::new(),
+            template: None,
+            records_count: 0,
+            cwd: String::new(),
+            is_live: true,
+            unread: false,
+        }
+    }
+
+    #[test]
+    fn family_forest_nests_children_and_summarizes_descendants() {
+        let agents = vec![
+            projection_agent("root", None, Some(ProgramState::Working)),
+            projection_agent("child-a", Some("root"), Some(ProgramState::Working)),
+            projection_agent("child-b", Some("root"), Some(ProgramState::Blocked)),
+            projection_agent("grandchild", Some("child-a"), Some(ProgramState::Done)),
+            projection_agent("other-root", None, Some(ProgramState::Idle)),
+        ];
+        let refs: Vec<&AgentProjection> = agents.iter().collect();
+        let forest = build_family_forest(&refs);
+        assert_eq!(forest.len(), 2);
+        let root = &forest[0];
+        assert_eq!(root.agent.address, "root");
+        assert_eq!(root.descendant_count, 3);
+        assert_eq!(root.counts.working, 1);
+        assert_eq!(root.counts.blocked, 1);
+        assert_eq!(root.counts.done, 1);
+        let child_a = root
+            .children
+            .iter()
+            .find(|child| child.agent.address == "child-a")
+            .unwrap();
+        assert_eq!(child_a.descendant_count, 1);
+        assert_eq!(child_a.children[0].agent.address, "grandchild");
+        assert!(forest[1].children.is_empty());
+    }
+
+    #[test]
+    fn family_forest_keeps_filtered_or_cyclic_agents_visible_once() {
+        let agents = vec![
+            projection_agent("orphan", Some("missing"), Some(ProgramState::Idle)),
+            projection_agent("cycle-a", Some("cycle-b"), Some(ProgramState::Working)),
+            projection_agent("cycle-b", Some("cycle-a"), Some(ProgramState::Working)),
+        ];
+        let refs: Vec<&AgentProjection> = agents.iter().collect();
+        let forest = build_family_forest(&refs);
+        let mut addresses = Vec::new();
+        fn collect<'a>(node: &'a FamilyNode<'a>, out: &mut Vec<&'a str>) {
+            out.push(node.agent.address.as_str());
+            for child in &node.children {
+                collect(child, out);
+            }
+        }
+        for root in &forest {
+            collect(root, &mut addresses);
+        }
+        addresses.sort();
+        assert_eq!(addresses, ["cycle-a", "cycle-b", "orphan"]);
     }
 }
