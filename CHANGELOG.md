@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.3
+
+- Fix clippy warnings in sidebar family tests that blocked the 0.1.2 macOS build.
+- Include the Changes view diff rewrite and agent family tree sidebar from 0.1.2.
+
 ## 0.1.2
 
 - Rebuild the Changes view on gpui-component's diff surface with a resizable, fullscreen-capable panel, file list and search navigation.

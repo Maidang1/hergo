@@ -2455,7 +2455,7 @@ mod tests {
 
     #[test]
     fn family_forest_nests_children_and_summarizes_descendants() {
-        let agents = vec![
+        let agents = [
             projection_agent("root", None, Some(ProgramState::Working)),
             projection_agent("child-a", Some("root"), Some(ProgramState::Working)),
             projection_agent("child-b", Some("root"), Some(ProgramState::Blocked)),
@@ -2483,7 +2483,7 @@ mod tests {
 
     #[test]
     fn family_forest_keeps_filtered_or_cyclic_agents_visible_once() {
-        let agents = vec![
+        let agents = [
             projection_agent("orphan", Some("missing"), Some(ProgramState::Idle)),
             projection_agent("cycle-a", Some("cycle-b"), Some(ProgramState::Working)),
             projection_agent("cycle-b", Some("cycle-a"), Some(ProgramState::Working)),
